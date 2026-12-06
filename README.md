@@ -158,7 +158,3 @@ cd studio/web; npm install; npx tsc --noEmit; npm run build   # фронтенд
 ## Лицензия
 
 **GNU GPL v3.0** (см. [`LICENSE`](LICENSE)) — код открыт, но его нельзя закрыть и перепродавать.
-
-## О проекте
-
-Vas Clipper — собственная сборка и редизайн (https://github.com/werty636/vas-clipper). Основан на открытом проекте boCut (https://github.com/JAGUARWR/boCut_), распространяемом по лицензии GNU GPL v3: текст лицензии и указание исходного проекта сохранены, как того требует лицензия.
