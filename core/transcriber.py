@@ -1,0 +1,860 @@
+"""Транскрибация речи через faster-whisper и генерация ASS-субтитров для шортсов.
+
+Модель работает на CPU (ctranslate2 на Windows не поддерживает CUDA).
+Субтитры оформляются крупными фразами по 3-4 слова в нижней трети кадра.
+"""
+from __future__ import annotations
+
+import contextlib
+import gc
+import os
+import threading
+import re
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
+
+from core import network, paths
+from core.processor import CancelledError
+
+
+class WhisperDownloadError(RuntimeError):
+    """Модель речи не скачана ни с huggingface.co, ни с зеркала."""
+
+
+HF_MIRROR_ENDPOINT = "https://hf-mirror.com"
+HF_PRIMARY_ENDPOINT = "https://huggingface.co"
+# Полная модель речи весит сотни МБ; обрывок < 10 МБ считаем недокачанным.
+_MIN_MODEL_BIN_BYTES = 10 * 1024 * 1024
+_WHISPER_ALLOW_PATTERNS = (
+    "config.json",
+    "preprocessor_config.json",
+    "model.bin",
+    "tokenizer.json",
+    "vocabulary.*",
+)
+_WHISPER_DOWNLOAD_ERR_MSG = (
+    "Не удалось скачать модель речи (нет доступа к Hugging Face). "
+    "Включите системный VPN на 1–2 минуты для первого запуска — дальше модель работает офлайн"
+)
+
+
+@dataclass(frozen=True)
+class Word:
+    start: float
+    end: float
+    text: str
+    hidden: bool = False
+    censored: bool = False
+
+
+# Встроенный словарь русских матерных корней без ложных срабатываний на «оскорблять»,
+# «ребёнок», «хлеб», «команда», «художник», «подстрахуй», «рубля» и т.п.
+_RU_MAT_PATTERNS = (
+    re.compile(
+        r"^(?:по|на|за|о|об|от|до|вы|при|раз|рас|пере|в|у|с|ни)?ху"
+        r"(?:й[а-яё]*|я[а-яё]*|ю[а-яё]*|ё[а-яё]*|е(?:в|ё|и|й|л|м|н|р|с|т|ш)[а-яё]*"
+        r"|и(?:л|м|т|ш|щ)[а-яё]*|ли[а-яё]{0,2}|ня[а-яё]*)$"
+    ),
+    re.compile(r"^[а-яё]*пизд[аеёиоуыюя][а-яё]*$"),
+    re.compile(
+        r"^(?:вы|в|до|за|из|ис|на|недо|о|об|от|пере|по|под|при|про|раз|рас|с|съ|у|"
+        r"долбо|мозго|козло|мудо)?"
+        r"(?:еб(?:а[лнст][а-яё]*|ё[бмнш][а-яё]*|у[йчт][а-яё]*|и[сщт][а-яё]*|"
+        r"ут[а-яё]*|ну[а-яё]*|он[а-яё]*|л(?:а[нв][а-яё]*|о|и)|к[аиу])|"
+        r"ёб(?:а[а-яё]*|н[а-яё]*|т[а-яё]*|у[а-яё]*|ы[а-яё]*|$)|"
+        r"(?:у|за|съ|въ|объ|разъ|подъ|вые|до|на|по|про)ёб[а-яё]*)$"
+    ),
+    re.compile(r"^(?:вы|от)?бля(?:$|ть$|д[а-яё]*|ц[а-яё]*|х[а-яё]*)$"),
+    re.compile(r"^(?:сук[аиу]|суч(?:к[аиу]|ар[аы]))$"),
+    re.compile(
+        r"^(?:пид[оа]?р[а-яё]*|пидр[а-яё]*|педик[а-яё]*|гондон[а-яё]*|"
+        r"гандон[а-яё]*|шлюх[аеиуо][а-яё]*|муд(?:ак[а-яё]*|ил[аоы][а-яё]*|озвон[а-яё]*))$"
+    ),
+)
+
+
+def is_profane_ru(text: str) -> bool:
+    """Проверяет отдельное слово на русский мат (без ложных срабатываний на обычные корни)."""
+    clean = re.sub(r"^[^a-zA-Zа-яА-ЯёЁ0-9]+|[^a-zA-Zа-яА-ЯёЁ0-9]+$", "", (text or "").lower())
+    if not clean:
+        return False
+    # Токены с дефисом проверяем по частям («блять-то», «по-ебаному»).
+    for part in clean.split("-"):
+        if not part:
+            continue
+        # Исключаем редкое слово «хулиган» (ловит шаблон хули*).
+        if part.startswith("хулиган"):
+            continue
+        if any(rx.match(part) for rx in _RU_MAT_PATTERNS):
+            return True
+    return False
+
+
+def auto_censor_words(words: list[dict]) -> list[dict]:
+    """Помечает слова с матерными корнями флагом censored=True."""
+    out: list[dict] = []
+    for w in words:
+        item = dict(w)
+        if is_profane_ru(str(item.get("word") or "")):
+            item["censored"] = True
+        out.append(item)
+    return out
+
+
+_MODELS: dict = {}
+
+_ASS_HEADER = """[Script Info]
+ScriptType: v4.00+
+PlayResX: 1080
+PlayResY: 1920
+WrapStyle: 0
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Shorts,{font},{size},&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,4,0,2,60,60,{margin_v},1
+{extra_styles}
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+"""
+
+
+def _hex_to_ass_bgr(hex_color: str, fallback: str = "FFFFFF") -> str:
+    clean = (hex_color or "").strip().lstrip("#")
+    if len(clean) != 6 or any(c not in "0123456789abcdefABCDEF" for c in clean):
+        clean = fallback
+    clean = clean.upper()
+    return "&H00" + clean[4:6] + clean[2:4] + clean[0:2]
+
+
+def _hook_style_and_event(
+    hook: dict | None,
+    duration: float,
+    font_name: str = "Montserrat ExtraBold",
+    top_badge: str | None = None,
+) -> tuple[str, str]:
+    styles: list[str] = []
+    events: list[str] = []
+    font = (font_name or "Montserrat ExtraBold").replace(",", " ").strip() or "Montserrat ExtraBold"
+    end_ts = _ass_time(max(0.2, duration))
+
+    badge_clean = str(top_badge or "").strip().replace("{", "(").replace("}", ")")
+    if badge_clean:
+        styles.append(
+            f"Style: PartBadge,{font},58,&H00FFFFFF,&H00FFFFFF,&H00121212,&HB0000000,"
+            "-1,0,0,0,100,100,1,0,3,14,0,8,60,60,60,1"
+        )
+        badge_y = 175 if (hook and hook.get("enabled") and str(hook.get("text") or "").strip()) else 235
+        events.append(
+            f"Dialogue: 2,0:00:00.00,{end_ts},PartBadge,,0,0,0,,{{\\an5\\pos(540,{badge_y})}}{badge_clean}"
+        )
+
+    if hook and hook.get("enabled") and str(hook.get("text") or "").strip():
+        text = str(hook["text"]).strip().replace("{", "(").replace("}", ")").replace("\n", "\\N")
+        size = max(24, min(140, int(hook.get("size", 64))))
+        y = max(40, min(1860, int(hook.get("y", 220))))
+        primary = _hex_to_ass_bgr(str(hook.get("color") or "#FFFFFF"))
+        styles.append(
+            f"Style: Hook,{font},{size},{primary},&H00FFFFFF,&H00000000,&H80000000,"
+            "-1,0,0,0,100,100,0,0,1,5,2,8,60,60,60,1"
+        )
+        events.append(f"Dialogue: 1,0:00:00.00,{end_ts},Hook,,0,0,0,,{{\\an5\\pos(540,{y})}}{text}")
+
+    return "\n".join(styles), "\n".join(events)
+
+
+def _fmt_mmss(seconds: float) -> str:
+    sec = max(0, int(round(seconds)))
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+
+
+def _whisper_repo_id(model_size: str) -> str:
+    try:
+        from faster_whisper import utils as fw_utils
+
+        if "/" in model_size:
+            return model_size
+        return fw_utils._MODELS.get(model_size, f"Systran/faster-whisper-{model_size}")
+    except Exception:
+        return model_size if "/" in model_size else f"Systran/faster-whisper-{model_size}"
+
+
+def _is_valid_model_dir(model_dir: Path) -> bool:
+    """Целостность модели: model.bin > 10 МБ, config.json и tokenizer.json на месте."""
+    bin_path = model_dir / "model.bin"
+    cfg_path = model_dir / "config.json"
+    tok_path = model_dir / "tokenizer.json"
+    try:
+        return (
+            bin_path.is_file()
+            and bin_path.stat().st_size > _MIN_MODEL_BIN_BYTES
+            and cfg_path.is_file()
+            and tok_path.is_file()
+        )
+    except OSError:
+        return False
+
+
+def _find_valid_cached_snapshot(model_size: str, cache_dir: Path) -> Path | None:
+    """Возвращает полный локальный снапшот из cache_dir, если в нём реально есть model.bin."""
+    direct = Path(model_size)
+    if direct.is_dir() and _is_valid_model_dir(direct):
+        return direct
+    repo_id = _whisper_repo_id(model_size)
+    snap_root = cache_dir / f"models--{repo_id.replace('/', '--')}" / "snapshots"
+    if not snap_root.is_dir():
+        return None
+    try:
+        candidates = sorted(
+            (p for p in snap_root.iterdir() if p.is_dir() and _is_valid_model_dir(p)),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+    except OSError:
+        return None
+    return candidates[0] if candidates else None
+
+
+def _configure_hf_timeouts() -> None:
+    os.environ["HF_HUB_DOWNLOAD_TIMEOUT"] = "120"
+    os.environ["HF_HUB_ETAG_TIMEOUT"] = "60"
+    # Ускоритель Xet у части провайдеров/VPN замирает на model.bin — качаем обычным HTTPS.
+    os.environ["HF_HUB_DISABLE_XET"] = "1"
+    try:
+        import huggingface_hub.constants as hf_constants
+
+        hf_constants.HF_HUB_DOWNLOAD_TIMEOUT = 120
+        hf_constants.HF_HUB_ETAG_TIMEOUT = 60
+        hf_constants.HF_HUB_DISABLE_XET = True
+    except Exception:
+        pass
+
+
+@contextlib.contextmanager
+def _hf_download_env(endpoint: str | None, proxy: str | None):
+    """Выставляет HF_ENDPOINT и прокси на время скачивания, восстанавливает в finally."""
+    import huggingface_hub.constants as hf_constants
+
+    proxy_vars = ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")
+    saved_env = {k: os.environ.get(k) for k in ("HF_ENDPOINT", *proxy_vars)}
+    saved_endpoint = hf_constants.ENDPOINT
+    try:
+        if endpoint:
+            os.environ["HF_ENDPOINT"] = endpoint
+            hf_constants.ENDPOINT = endpoint
+        if proxy:
+            for k in proxy_vars:
+                os.environ[k] = proxy
+        else:
+            # Прямая попытка: убираем прокси, чтобы huggingface_hub не ушёл через VPN.
+            for k in proxy_vars:
+                os.environ.pop(k, None)
+        yield
+    finally:
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        hf_constants.ENDPOINT = saved_endpoint
+
+
+def _whisper_download_strategies(proxy: str | None) -> list[tuple[str, str, str | None]]:
+    """До 4 маршрутов: HF через прокси -> HF напрямую -> зеркало напрямую -> зеркало через прокси."""
+    strategies: list[tuple[str, str, str | None]] = []
+    if proxy:
+        strategies.append(("huggingface.co через прокси", HF_PRIMARY_ENDPOINT, proxy))
+    strategies.append(("huggingface.co напрямую", HF_PRIMARY_ENDPOINT, None))
+    strategies.append(("hf-mirror.com напрямую", HF_MIRROR_ENDPOINT, None))
+    if proxy:
+        strategies.append(("hf-mirror.com через прокси", HF_MIRROR_ENDPOINT, proxy))
+    return strategies
+
+
+def _short_error_reason(exc: Exception | None) -> str:
+    """Короткая понятная причина сбоя для лога/отчёта (таймаут / SSL / DNS / 403…)."""
+    if exc is None:
+        return "неизвестная ошибка"
+    text = " ".join(str(exc).split())
+    low = text.lower()
+    if isinstance(exc, TimeoutError) or "timed out" in low or "timeout" in low:
+        kind = "таймаут"
+    elif "ssl" in low or "eof" in low or "handshake" in low:
+        kind = "SSL/обрыв соединения"
+    elif "getaddrinfo" in low or "name or service not known" in low or "dns" in low:
+        kind = "DNS"
+    elif "403" in low:
+        kind = "403 Forbidden"
+    elif "401" in low:
+        kind = "401 Unauthorized"
+    elif "429" in low:
+        kind = "429 Too Many Requests"
+    else:
+        kind = type(exc).__name__
+    return f"{kind}: {text[:160]}"
+
+
+@contextlib.contextmanager
+def _report_download_size(cache_dir: Path, log: Callable[[str], None], interval: float = 10.0):
+    """Пока идёт скачивание, пишет в журнал размер кэша: видно, идёт загрузка или стоит."""
+    stop = threading.Event()
+
+    def _size_mb() -> float:
+        total = 0
+        for item in cache_dir.rglob("*"):
+            try:
+                if item.is_file() and not item.is_symlink():
+                    total += item.stat().st_size
+            except OSError:
+                pass
+        return total / (1024 * 1024)
+
+    def _watch() -> None:
+        while not stop.wait(interval):
+            log(f"Скачивание модели: в кэше {_size_mb():.0f} МБ…")
+
+    thread = threading.Thread(target=_watch, daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join(timeout=2.0)
+
+
+def _download_whisper_snapshot(
+    repo_id: str, cache_dir: Path, endpoint: str | None, proxy: str | None = None
+) -> Path:
+    import huggingface_hub
+
+    _configure_hf_timeouts()
+    with _hf_download_env(endpoint, proxy):
+        local_path = Path(
+            huggingface_hub.snapshot_download(
+                repo_id,
+                cache_dir=str(cache_dir),
+                allow_patterns=list(_WHISPER_ALLOW_PATTERNS),
+                etag_timeout=60,
+                max_workers=4,
+                endpoint=endpoint,
+            )
+        )
+    if not _is_valid_model_dir(local_path):
+        raise RuntimeError(f"Скачивание неполное — отсутствует полный model.bin в {local_path}")
+    return local_path
+
+
+def _is_network_or_incomplete_error(exc: Exception) -> bool:
+    low = str(exc).lower()
+    markers = (
+        "ssl", "timeout", "timed out", "handshake", "eof", "connection",
+        "maxretriesexceeded", "connecttimeout", "readtimeout", "network",
+        "model.bin", "localentrynotfound", "offline", "cannot find", "403", "429", "502", "503", "504",
+    )
+    return any(m in low for m in markers) or isinstance(exc, (TimeoutError, ConnectionError, OSError))
+
+
+def _load_whisper_model(
+    WhisperModel,
+    model_size: str,
+    device: str,
+    compute_type: str,
+    cpu_threads: int,
+    log: Callable[[str], None],
+):
+    cache_dir = Path(paths.MODELS_CACHE_DIR)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    _configure_hf_timeouts()
+    base_kwargs: dict = {
+        "device": device,
+        "compute_type": compute_type,
+        "download_root": str(cache_dir),
+    }
+    if cpu_threads > 0 and device == "cpu":
+        base_kwargs["cpu_threads"] = int(cpu_threads)
+
+    direct = Path(model_size)
+    if direct.is_dir() and _is_valid_model_dir(direct):
+        return WhisperModel(str(direct), local_files_only=True, **base_kwargs)
+
+    # Если полноценный снапшот с model.bin уже скачан — сразу открываем офлайн без лишних запросов
+    cached = _find_valid_cached_snapshot(model_size, cache_dir)
+    if cached is not None:
+        try:
+            log(f"Использую локальный кэш Whisper ({cached.parent.parent.name})…")
+            return WhisperModel(str(cached), local_files_only=True, **base_kwargs)
+        except Exception as cache_exc:
+            if device == "cuda" and not _is_network_or_incomplete_error(cache_exc):
+                raise
+            log(f"Локальный кэш не открылся ({cache_exc}), пробую докачать…")
+
+    # Последовательный перебор маршрутов с таймаутами и логом каждой попытки.
+    repo_id = _whisper_repo_id(model_size)
+    proxy = network.resolve_active_proxy()
+    last_exc: Exception | None = None
+    for label, endpoint, use_proxy in _whisper_download_strategies(proxy):
+        # Перед каждой попыткой проверяем целостность кэша: битая недокачанная
+        # папка игнорируется, полная — открывается офлайн без сети.
+        cached = _find_valid_cached_snapshot(model_size, cache_dir)
+        if cached is not None:
+            try:
+                return WhisperModel(str(cached), local_files_only=True, **base_kwargs)
+            except Exception:
+                pass
+        log(f"Загрузка модели речи: {label}…")
+        try:
+            with _report_download_size(cache_dir, log):
+                local_path = _download_whisper_snapshot(repo_id, cache_dir, endpoint, proxy=use_proxy)
+            return WhisperModel(str(local_path), local_files_only=True, **base_kwargs)
+        except Exception as exc:
+            last_exc = exc
+            if device == "cuda" and not _is_network_or_incomplete_error(exc):
+                raise
+            log(f"Маршрут «{label}» не удался: {_short_error_reason(exc)}")
+            continue
+
+    reason = _short_error_reason(last_exc)
+    log(f"Модель речи не скачана ни одним маршрутом. Последняя ошибка: {reason}")
+    raise WhisperDownloadError(f"{_WHISPER_DOWNLOAD_ERR_MSG}. Последняя ошибка: {reason}") from last_exc
+
+
+def transcribe_words(
+    video_path,
+    model_size: str = "small",
+    language: str | None = None,
+    log: Callable[[str], None] | None = None,
+    cancel_event=None,
+    duration: float = 0.0,
+    progress: Callable[[str, float], None] | None = None,
+    device: str = "cpu",
+    compute_type: str = "int8",
+    cpu_threads: int = 0,
+) -> list[Word]:
+    from faster_whisper import WhisperModel
+
+    log = log or (lambda _msg: None)
+    model = None
+    using_mock = model_size in _MODELS
+    cache_key = (model_size, device, compute_type, int(cpu_threads))
+    active_device = device
+
+    def _run_with_model(mdl, dev_label: str) -> tuple[list[Word], object]:
+        log(f"Транскрибация речи (faster-whisper · {dev_label})…")
+        if progress:
+            progress(f"Анализ аудио и VAD ({model_size})…", 0.02)
+        segments, info = mdl.transcribe(
+            str(video_path),
+            language=language,
+            word_timestamps=True,
+            vad_filter=True,
+        )
+        total_dur = max(0.0, float(duration or getattr(info, "duration", 0.0) or 0.0))
+        out_words: list[Word] = []
+        last_report = 0.0
+        last_progress_t = 0.0
+        t0 = time.monotonic()
+        for segment in segments:
+            if cancel_event is not None and cancel_event.is_set():
+                raise CancelledError("Транскрибация отменена пользователем")
+            for w in segment.words or []:
+                text = w.word.strip()
+                if text:
+                    out_words.append(Word(w.start, w.end, text))
+            now = time.monotonic()
+            if progress and (now - last_progress_t >= 0.5):
+                last_progress_t = now
+                elapsed = max(0.2, now - t0)
+                speed_x = segment.end / elapsed
+                if total_dur > 0:
+                    frac = min(1.0, segment.end / total_dur)
+                    eta = max(0.0, (total_dur - segment.end) / max(0.05, speed_x))
+                    progress(
+                        f"Речь ({model_size}): {_fmt_mmss(segment.end)} / {_fmt_mmss(total_dur)} "
+                        f"({frac:.0%}) · {speed_x:.1f}× · ~{_fmt_mmss(eta)}",
+                        frac,
+                    )
+                else:
+                    progress(f"Речь ({model_size}): {_fmt_mmss(segment.end)} · {speed_x:.1f}×", 0.5)
+            if segment.end - last_report >= 30:
+                log(f"Распознано до {segment.end:.0f} сек…")
+                last_report = segment.end
+        return out_words, info
+
+    try:
+        if using_mock:
+            model = _MODELS[model_size]
+        else:
+            log(f"Загрузка модели Whisper '{model_size}' ({device}/{compute_type})…")
+            if progress:
+                progress(f"Загрузка модели Whisper ({model_size})…", 0.0)
+            try:
+                model = _MODELS.get(cache_key)
+                if model is None:
+                    model = _load_whisper_model(
+                        WhisperModel, model_size, device, compute_type, cpu_threads, log
+                    )
+                    _MODELS[cache_key] = model
+            except WhisperDownloadError:
+                raise
+            except Exception as exc:
+                if device != "cuda":
+                    raise
+                log(f"CUDA для Whisper недоступен ({exc}), переключаюсь на CPU (int8)…")
+                active_device = "cpu"
+                cache_key = (model_size, "cpu", "int8", int(cpu_threads))
+                model = _load_whisper_model(
+                    WhisperModel, model_size, "cpu", "int8", cpu_threads, log
+                )
+                _MODELS[cache_key] = model
+
+        try:
+            words, info = _run_with_model(model, active_device)
+        except CancelledError:
+            raise
+        except Exception as exc:
+            if active_device != "cuda" or using_mock:
+                raise
+            log(f"Сбой Whisper на CUDA ({exc}), повтор на CPU (int8)…")
+            _MODELS.pop(cache_key, None)
+            del model
+            gc.collect()
+            active_device = "cpu"
+            cache_key = (model_size, "cpu", "int8", int(cpu_threads))
+            model = _load_whisper_model(
+                WhisperModel, model_size, "cpu", "int8", cpu_threads, log
+            )
+            _MODELS[cache_key] = model
+            words, info = _run_with_model(model, "cpu")
+    finally:
+        # Освобождаем модель из VRAM/RAM до старта тяжёлого рендера FFmpeg.
+        if not using_mock:
+            _MODELS.pop(cache_key, None)
+            if model is not None:
+                del model
+            gc.collect()
+
+    words = merge_broken_tokens(words)
+    log(f"Транскрибация готова: {len(words)} слов, язык: {info.language} ({info.language_probability:.0%})")
+    if progress:
+        progress(f"Речь распознана: {len(words)} слов ({info.language})", 1.0)
+    return words
+
+
+def merge_broken_tokens(words: list[Word]) -> list[Word]:
+    """Склеивает разорванные токены Whisper: '26'+'-го', '4'+'.7', 'что'+'-то'.
+
+    Обрывок с ведущим дефисом/точкой (или цифра после дефиса/точки у
+    предыдущего слова) присоединяется к предыдущему слову вместе с таймингами,
+    чтобы такие токены не разрывались на разные экраны субтитров.
+    """
+    out: list[Word] = []
+    for w in words:
+        text = w.text.strip()
+        if not text:
+            continue
+        if out and (text[0] in "-." or (out[-1].text[-1] in "-." and text[0].isdigit())):
+            prev = out[-1]
+            out[-1] = Word(
+                prev.start,
+                w.end,
+                prev.text + text,
+                hidden=prev.hidden and w.hidden,
+                censored=prev.censored or w.censored,
+            )
+        else:
+            out.append(Word(w.start, w.end, text, hidden=w.hidden, censored=w.censored))
+    return out
+
+
+def _ass_time(seconds: float) -> str:
+    centis = max(0, int(round(seconds * 100)))
+    h, rem = divmod(centis, 360000)
+    m, rem = divmod(rem, 6000)
+    s, cs = divmod(rem, 100)
+    return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
+
+
+def group_words(
+    words: list[Word],
+    max_words: int = 4,
+    max_duration: float = 2.8,
+    max_gap: float = 0.6,
+) -> list[list[Word]]:
+    """Короткие фразы для чтения на телефоне: до 4 слов, до ~3 сек, разрыв по паузе."""
+    words = [w for w in merge_broken_tokens(words) if not w.hidden]
+    phrases: list[list[Word]] = []
+    current: list[Word] = []
+    for word in words:
+        if current and (
+            len(current) >= max_words
+            or word.start - current[-1].end > max_gap
+            or word.end - current[0].start > max_duration
+        ):
+            phrases.append(current)
+            current = []
+        current.append(word)
+    if current:
+        phrases.append(current)
+    return phrases
+
+
+def phrases_to_events(phrases: list[list[Word]]) -> list[tuple[float, float, str]]:
+    """Фразы в события (начало, конец, текст) для ASS и ИИ-обработки."""
+    events: list[tuple[float, float, str]] = []
+    for phrase in phrases:
+        visible = [w for w in phrase if not w.hidden]
+        if not visible:
+            continue
+        joined = " ".join("***" if w.censored else w.text for w in visible)
+        events.append((visible[0].start, visible[-1].end, joined))
+    return events
+
+
+def write_ass_events(
+    events: list,
+    clip_start: float,
+    clip_end: float,
+    out_path,
+    margin_v: int = 400,
+    font_name: str = "Arial",
+    font_size: int = 72,
+    hook: dict | None = None,
+    top_badge: str | None = None,
+) -> Path:
+    """ASS-файл для одного клипа из готовых событий; тайминги сдвигаются к началу клипа.
+
+    margin_v - отступ текста снизу (safe zone соцсетей); в сплите с вебкой
+    снизу вызывающий поднимает текст над стыком зон.
+    """
+    font = (font_name or "Arial").replace(",", " ").strip() or "Arial"
+    size = max(24, min(160, int(font_size)))
+    hook_style, hook_event = _hook_style_and_event(
+        hook, max(0.2, clip_end - clip_start), font_name=font, top_badge=top_badge
+    )
+    extra_styles = (hook_style + "\n") if hook_style else ""
+    lines = [_ASS_HEADER.format(margin_v=margin_v, font=font, size=size, extra_styles=extra_styles)]
+    if hook_event:
+        lines.append(hook_event)
+    for ev in events:
+        if isinstance(ev, dict):
+            if ev.get("hidden"):
+                continue
+            start = float(ev["start"])
+            end = float(ev["end"])
+            if "words" in ev and isinstance(ev["words"], list):
+                vis = [w for w in ev["words"] if not w.get("hidden")]
+                if not vis:
+                    continue
+                text = " ".join("***" if w.get("censored") else str(w.get("word") or w.get("text") or "") for w in vis)
+            else:
+                text = "***" if ev.get("censored") else str(ev.get("text") or ev.get("word") or "")
+        else:
+            start, end, text = ev[0], ev[1], str(ev[2])
+        if not text.strip():
+            continue
+        if end > clip_start and start < clip_end:
+            shifted_start = max(start, clip_start) - clip_start
+            shifted_end = min(end, clip_end) - clip_start
+            text = text.replace("{", "(").replace("}", ")")
+            lines.append(
+                f"Dialogue: 0,{_ass_time(shifted_start)},{_ass_time(shifted_end)},"
+                f"Shorts,,0,0,0,,{text}"
+            )
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return out_path
+
+
+def write_ass(words: list[Word], clip_start: float, clip_end: float, out_path,
+              margin_v: int = 400, font_name: str = "Arial", font_size: int = 72,
+              hook: dict | None = None) -> Path:
+    """ASS-файл для одного клипа: тайминги слов сдвигаются относительно начала клипа."""
+    return write_ass_events(phrases_to_events(group_words(words)), clip_start, clip_end,
+                            out_path, margin_v=margin_v, font_name=font_name,
+                            font_size=font_size, hook=hook)
+
+
+def write_ass_hook(
+    duration: float,
+    out_path,
+    hook: dict | None = None,
+    font_name: str = "Montserrat ExtraBold",
+    top_badge: str | None = None,
+) -> Path:
+    """ASS-файл только с верхней надписью (хуком / бейджем «Часть N»), если субтитры выключены."""
+    return write_ass_events([], 0.0, duration, out_path, font_name=font_name, hook=hook, top_badge=top_badge)
+
+
+# --- Караоке-субтитры --------------------------------------------------------
+
+SUBTITLE_FONTS = [
+    "Montserrat ExtraBold",
+    "Arial",
+    "Impact",
+    "Segoe UI",
+    "Verdana",
+]
+
+KARAOKE_ACCENTS = {
+    "Жёлтый": "FFE24A",
+    "Белый": "FFFFFF",
+    "Голубой": "3DC8FF",
+    "Зелёный": "6BFF8C",
+    "Розовый": "FF5C8A",
+    "Оранжевый": "FF8A3D",
+}
+
+# PrimaryColour - цвет подсветки текущего слова, SecondaryColour - ещё не
+# произнесённого текста: libass закрашивает слово ровно в его момент (\k).
+_KARAOKE_HEADER = """[Script Info]
+ScriptType: v4.00+
+PlayResX: 1080
+PlayResY: 1920
+WrapStyle: 2
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Karaoke,{font},{size},{primary},&H00FFFFFF,&H00000000,&H80000000,0,0,0,0,100,100,1,0,1,7,3,2,70,70,{margin_v},1
+{extra_styles}
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+"""
+
+
+def build_karaoke_cues(
+    words: list[Word],
+    clip_start: float,
+    clip_end: float,
+    max_words: int = 6,
+    max_chars: int = 32,
+    max_gap: float = 0.55,
+) -> list[dict]:
+    """Реплики караоке: до 6 слов / 32 символов, разрыв по паузе и пунктуации.
+
+    Реплика висит ещё 0.6 с после речи (минимум 1.8 с) и не дольше следующей.
+    Тайминги слов сдвинуты относительно начала клипа.
+    """
+    words = [w for w in merge_broken_tokens(words) if not w.hidden]
+    local = []
+    for w in words:
+        if w.end <= clip_start or w.start >= clip_end:
+            continue
+        s = max(0.0, w.start - clip_start)
+        e = max(min(w.end, clip_end) - clip_start, s + 0.05)
+        token = "***" if w.censored else w.text.strip()
+        if token:
+            local.append({
+                "word": token,
+                "start": s,
+                "end": e,
+                "censored": bool(w.censored),
+            })
+    local.sort(key=lambda x: x["start"])
+
+    cues: list[list[dict]] = []
+    cur: list[dict] = []
+    for w in local:
+        if cur:
+            gap = w["start"] - cur[-1]["end"]
+            length = len(" ".join(x["word"] for x in cur)) + len(w["word"]) + 1
+            if gap > max_gap or length > max_chars or len(cur) >= max_words:
+                cues.append(cur)
+                cur = []
+        cur.append(w)
+        if re.search(r"[.!?…]$", w["word"]):
+            cues.append(cur)
+            cur = []
+    if cur:
+        cues.append(cur)
+
+    merged: list[list[dict]] = []
+    for cue in cues:
+        if merged:
+            prev = merged[-1]
+            fits = (len(prev) + len(cue) <= max_words
+                    and len(" ".join(x["word"] for x in prev + cue)) <= max_chars)
+            if cue[0]["start"] - prev[0]["start"] < 0.35 and fits:
+                prev.extend(cue)
+                continue
+        merged.append(list(cue))
+
+    clip_len = max(0.1, clip_end - clip_start)
+    out: list[dict] = []
+    for i, cue in enumerate(merged):
+        start = cue[0]["start"]
+        spoken = max(x["end"] for x in cue)
+        nxt = merged[i + 1][0]["start"] if i + 1 < len(merged) else clip_len
+        end = max(min(nxt, max(spoken + 0.6, start + 1.8), clip_len), start + 0.1)
+        out.append({"start": start, "end": end, "words": cue})
+    return out
+
+
+def write_ass_karaoke(
+    cues: list[dict],
+    out_path,
+    accent: str = "Жёлтый",
+    uppercase: bool = True,
+    size: int = 96,
+    margin_v: int = 400,
+    font_name: str = "Montserrat ExtraBold",
+    hook: dict | None = None,
+    clip_duration: float = 0.0,
+    top_badge: str | None = None,
+) -> Path:
+    """ASS с караоке-подсветкой \\k по словам; по умолчанию Montserrat ExtraBold (assets/fonts)."""
+    hexcol = KARAOKE_ACCENTS.get(accent, KARAOKE_ACCENTS["Жёлтый"])
+    primary = "&H00" + hexcol[4:6] + hexcol[2:4] + hexcol[0:2]
+    font = (font_name or "Montserrat ExtraBold").replace(",", " ").strip() or "Montserrat ExtraBold"
+    inferred_dur = max([clip_duration] + [float(c.get("end", 0.0)) for c in cues])
+    hook_style, hook_event = _hook_style_and_event(
+        hook, max(0.2, inferred_dur), font_name=font, top_badge=top_badge
+    )
+    extra_styles = (hook_style + "\n") if hook_style else ""
+    lines = [_KARAOKE_HEADER.format(size=size, primary=primary, margin_v=margin_v, font=font, extra_styles=extra_styles)]
+    if hook_event:
+        lines.append(hook_event)
+    for cue in cues:
+        visible_words = [w for w in cue.get("words", []) if not w.get("hidden")]
+        if not visible_words:
+            continue
+        tokens = [
+            ("***" if w.get("censored") else (w["word"].upper() if uppercase else w["word"]))
+            .replace("{", "(").replace("}", ")")
+            for w in visible_words
+        ]
+        karaoke: list[int] = []
+        for wi, w in enumerate(visible_words):
+            nxt = visible_words[wi + 1]["start"] if wi + 1 < len(visible_words) else cue["end"]
+            karaoke.append(max(0, round(min(nxt, cue["end"]) * 100) - round(w["start"] * 100)))
+        groups = [list(range(len(tokens)))]
+        total = sum(len(t) + 1 for t in tokens) - 1
+        if total > 24 and len(tokens) > 1:
+            best, best_score = None, None
+            for split in range(1, len(tokens)):
+                left = " ".join(tokens[:split])
+                right = " ".join(tokens[split:])
+                score = (max(len(left), len(right)), abs(len(left) - len(right)))
+                if best_score is None or score < best_score:
+                    best, best_score = split, score
+            groups = [list(range(best)), list(range(best, len(tokens)))]
+        rendered = [" ".join(f"{{\\k{karaoke[ti]}}}{tokens[ti]}" for ti in g) for g in groups]
+        body = "\\N".join(rendered)
+        widest = max(len(" ".join(tokens[i] for i in g)) for g in groups)
+        size_tag = f"\\fs{max(40, int(round(size * 24 / widest)))}" if widest > 24 else ""
+        # \pos перебивает MarginV: 1920-margin_v = safe zone над интерфейсом соцсетей.
+        tags = (f"\\an2\\pos(540,{1920 - margin_v})\\fad(90,130){size_tag}"
+                f"\\fscx104\\fscy104\\t(0,170,\\fscx100\\fscy100)")
+        lines.append(
+            f"Dialogue: 0,{_ass_time(cue['start'])},{_ass_time(cue['end'])},"
+            f"Karaoke,,0,0,0,,{{{tags}}}{body}"
+        )
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return out_path

@@ -1,0 +1,1469 @@
+"""Фоновый менеджер задач Vas Clipper: 1 тяжёлый проект + лёгкий пул перерендера."""
+from __future__ import annotations
+
+import logging
+import re
+import secrets
+import shutil
+import threading
+import time
+import traceback
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from core import ai, banner_timing, paths, processor, publisher, runtime, splitter, transcriber, webcam_detect
+from core.downloader import DownloadCancelled
+from core.pipeline import JobConfig, run_job
+from core.processor import CancelledError, Renderer, SplitSettings, render_clips, split_heights
+from studio.server.config_bridge import build_job_config, merge_studio_config
+from studio.server.db import StudioDB
+from utils.system_check import PROJECT_ROOT, check_system, run_hidden
+
+log = logging.getLogger("studio.jobs")
+
+
+def _project_out_dir(proj: dict) -> Path:
+    raw = str(proj.get("output_dir") or "").strip()
+    if raw:
+        return Path(raw)
+    return paths.OUTPUT_DIR / "studio_projects" / str(proj["id"])
+
+
+def _project_work_dir(project_id: str) -> Path:
+    return paths.TEMP_DIR / f"studio_{project_id}"
+
+
+_CRED_RE = re.compile(r"(https?|socks5h?)://[^:@\s]+:[^@\s]+@", re.IGNORECASE)
+
+
+def sanitize_diagnostic_text(text: str) -> str:
+    return _CRED_RE.sub(r"\1://***:***@", text or "")
+
+
+def write_last_error_log(
+    project_id: str,
+    title: str,
+    source: str,
+    mode: str,
+    tb_text: str,
+) -> Path | None:
+    """Сохраняет полный traceback последней ошибки пайплайна в USER_DATA_DIR/logs/last_error.log."""
+    try:
+        logs_dir = runtime.logs_dir()
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        err_path = logs_dir / "last_error.log"
+        stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        body = (
+            f"timestamp={stamp}\n"
+            f"app_version={runtime.APP_VERSION}\n"
+            f"project_id={project_id}\n"
+            f"title={title}\n"
+            f"mode={mode}\n"
+            f"source={sanitize_diagnostic_text(source)}\n"
+            f"---\n"
+            f"{sanitize_diagnostic_text(tb_text).rstrip()}\n"
+        )
+        err_path.write_text(body, encoding="utf-8")
+        return err_path
+    except Exception:
+        return None
+
+
+def _make_thumb(ffmpeg: str, mp4_path: Path, thumb_path: Path, duration: float) -> str:
+    thumb_path.parent.mkdir(parents=True, exist_ok=True)
+    ts = min(1.5, max(0.2, duration * 0.25))
+    proc = run_hidden(
+        [
+            ffmpeg, "-y", "-v", "error", "-ss", f"{ts:.2f}",
+            "-i", str(mp4_path), "-frames:v", "1", "-vf", "scale=360:-2",
+            str(thumb_path),
+        ],
+        capture_output=True, text=True, timeout=30,
+    )
+    if proc.returncode == 0 and thumb_path.is_file() and thumb_path.stat().st_size > 0:
+        return str(thumb_path)
+    return ""
+
+
+def _build_clip_ass(
+    words_data: list[dict],
+    clip_start: float,
+    clip_end: float,
+    ass_path: Path,
+    job_cfg,
+    time_offset: float = 0.0,
+    top_badge: str | None = None,
+) -> tuple[Path | None, Path | None]:
+    """Собирает ASS-файл для одного клипа из сохранённых words_json без повторного Whisper."""
+    hook_cfg = (
+        {
+            "enabled": True,
+            "text": job_cfg.hook_text,
+            "size": job_cfg.hook_size,
+            "color": job_cfg.hook_color,
+            "y": job_cfg.hook_y,
+        }
+        if job_cfg.hook_enabled and job_cfg.hook_text.strip()
+        else None
+    )
+
+    if job_cfg.sub_margin_v is not None:
+        margin_v = int(job_cfg.sub_margin_v)
+    else:
+        margin_v = 400
+        if job_cfg.split is not None and not job_cfg.split.cam_top:
+            _, h_scr = split_heights(job_cfg.split.cam_pct)
+            margin_v = 1920 - h_scr + 30
+
+    fonts_dir: Path | None = None
+    font = job_cfg.sub_font or ("Montserrat ExtraBold" if job_cfg.sub_style == "Караоке" else "Arial")
+    if font == "Montserrat ExtraBold":
+        fonts_dir = PROJECT_ROOT / "assets" / "fonts"
+
+    words = [
+        transcriber.Word(
+            float(w["start"]) + time_offset,
+            float(w["end"]) + time_offset,
+            str(w["word"]),
+            hidden=bool(w.get("hidden")),
+            censored=bool(w.get("censored")),
+        )
+        for w in (words_data or [])
+        if str(w.get("word") or "").strip()
+    ]
+
+    duration = max(0.2, clip_end - clip_start)
+    if job_cfg.subs_enabled and words:
+        if job_cfg.sub_style == "Караоке":
+            cues = transcriber.build_karaoke_cues(words, clip_start, clip_end)
+            transcriber.write_ass_karaoke(
+                cues,
+                ass_path,
+                accent=job_cfg.sub_accent,
+                uppercase=job_cfg.sub_caps,
+                size=int(job_cfg.sub_size or 96),
+                margin_v=margin_v,
+                font_name=font,
+                hook=hook_cfg,
+                clip_duration=duration,
+                top_badge=top_badge,
+            )
+        else:
+            events = transcriber.phrases_to_events(transcriber.group_words(words))
+            transcriber.write_ass_events(
+                events,
+                clip_start,
+                clip_end,
+                ass_path,
+                margin_v=margin_v,
+                font_name=font,
+                font_size=int(job_cfg.sub_size or 72),
+                hook=hook_cfg,
+                top_badge=top_badge,
+            )
+        return ass_path, fonts_dir
+
+    if hook_cfg is not None or (top_badge and str(top_badge).strip()):
+        transcriber.write_ass_hook(duration, ass_path, hook=hook_cfg, font_name=font, top_badge=top_badge)
+        return ass_path, fonts_dir
+
+    return None, None
+
+
+def _maybe_autodetect_split(
+    job_cfg: JobConfig,
+    src_media: Path,
+    ffmpeg: str,
+) -> tuple[float, float, float, float] | None:
+    """Если включён split без зафиксированной вебки — пробует найти её локально до рендера."""
+    if not (job_cfg.crop_mode == "split" and job_cfg.split is not None and job_cfg.auto_detect_webcam):
+        return None
+    if not src_media.is_file():
+        return None
+    try:
+        frames = webcam_detect.grab_probe_frames(
+            src_media, count=3, ffmpeg_location=Path(ffmpeg).parent
+        )
+        det = webcam_detect.detect_webcam_with_fallback(frames) if frames else None
+        if not det:
+            return None
+        reg = (
+            round(float(det["cx"]), 4),
+            round(float(det["cy"]), 4),
+            round(float(det["cw"]), 4),
+            round(float(det["ch"]), 4),
+        )
+        job_cfg.split = SplitSettings(
+            region=reg,
+            cam_top=job_cfg.split.cam_top,
+            cam_pct=job_cfg.split.cam_pct,
+            separator=job_cfg.split.separator,
+            sep_color=job_cfg.split.sep_color,
+        )
+        return reg
+    except Exception as exc:
+        log.warning("Не удалось автоопределить вебку для %s: %s", src_media.name, exc)
+        return None
+
+
+NON_BLOCKING_STATUSES = frozenset({"ready", "error", "failed", "cancelled", "interrupted"})
+
+
+class JobManager:
+    """Управляет приоритетной очередью проектов с поколениями запусков и быстрым пулом."""
+
+    def __init__(self, db: StudioDB) -> None:
+        self.db = db
+        self._light_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="studio-light")
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._pending_queue: list[tuple[str, int]] = []
+        self._run_tokens: dict[str, int] = {}
+        self._active_project_id: str | None = None
+        self._active_token: tuple[str, int] | None = None
+        self._interrupt_requested: set[tuple[str, int]] = set()
+        self._cancel_events: dict[tuple[str, int], threading.Event] = {}
+        self._renderers: dict[tuple[str, int], Renderer] = {}
+        self._active_procs: dict[tuple[str, int], set[Any]] = {}
+        self._logs: dict[str, deque[str]] = {}
+        self._batch_jobs: dict[str, dict[str, Any]] = {}
+        self._batch_cancels: dict[str, threading.Event] = {}
+        self._resume_flags: dict[tuple[str, int], bool] = {}
+
+        recovered = self.db.recover_zombie_projects()
+        if recovered > 0:
+            log.info("Восстановлено незавершённых задач прошлой сессии в interrupted: %d", recovered)
+
+        self._worker = self._start_worker_thread()
+
+    def _start_worker_thread(self) -> threading.Thread:
+        t = threading.Thread(target=self._worker_loop, daemon=True, name="studio-proj")
+        t.start()
+        return t
+
+    def _ensure_worker_alive(self) -> None:
+        with self._cond:
+            if not hasattr(self, "_worker") or self._worker is None or not self._worker.is_alive():
+                log.warning("Поток очереди studio-proj остановился — перезапускаю.")
+                self._worker = self._start_worker_thread()
+
+    def register_process(self, project_id: str, proc: Any, run_token: int | None = None) -> None:
+        if proc is None:
+            return
+        should_kill = False
+        with self._cond:
+            if run_token is None:
+                if self._active_token and self._active_token[0] == project_id:
+                    tok = self._active_token[1]
+                else:
+                    tok = self._run_tokens.get(project_id, 0)
+            else:
+                tok = int(run_token)
+            key = (project_id, tok)
+            ev = self._cancel_events.get(key)
+            if (ev is not None and ev.is_set()) or (key in self._interrupt_requested) or (
+                self._run_tokens.get(project_id, tok) != tok
+            ):
+                should_kill = True
+            else:
+                self._active_procs.setdefault(key, set()).add(proc)
+        if should_kill:
+            runtime.kill_process_tree(proc)
+
+    def unregister_process(self, project_id: str, proc: Any, run_token: int | None = None) -> None:
+        if proc is None:
+            return
+        with self._cond:
+            if run_token is None:
+                for key, procs in self._active_procs.items():
+                    if key[0] == project_id:
+                        procs.discard(proc)
+            else:
+                key = (project_id, int(run_token))
+                procs = self._active_procs.get(key)
+                if procs is not None:
+                    procs.discard(proc)
+
+    @staticmethod
+    def _kill_targets(
+        evs: list[threading.Event],
+        renderers: list[Renderer],
+        procs: list[Any],
+    ) -> None:
+        for ev in evs:
+            ev.set()
+        for r in renderers:
+            try:
+                r.cancel()
+            except Exception:
+                pass
+        for p in procs:
+            try:
+                runtime.kill_process_tree(p)
+            except Exception:
+                pass
+
+    def _collect_project_targets_locked(
+        self,
+        project_id: str,
+        *,
+        mark_interrupted: bool = False,
+    ) -> tuple[list[threading.Event], list[Renderer], list[Any]]:
+        evs: list[threading.Event] = []
+        renderers: list[Renderer] = []
+        procs: list[Any] = []
+        for key, ev in self._cancel_events.items():
+            if key[0] == project_id:
+                evs.append(ev)
+                if mark_interrupted:
+                    self._interrupt_requested.add(key)
+                else:
+                    self._interrupt_requested.discard(key)
+        for key, r in self._renderers.items():
+            if key[0] == project_id:
+                renderers.append(r)
+        for key, pset in self._active_procs.items():
+            if key[0] == project_id:
+                procs.extend(pset)
+        return evs, renderers, procs
+
+    def _allocate_queued_item_locked(
+        self,
+        project_id: str,
+        *,
+        front: bool = False,
+        is_resume: bool = False,
+    ) -> tuple[int, list[str]]:
+        self._pending_queue = [(pid, t) for pid, t in self._pending_queue if pid != project_id]
+        tok = self._run_tokens.get(project_id, 0) + 1
+        self._run_tokens[project_id] = tok
+        key = (project_id, tok)
+        self._cancel_events[key] = threading.Event()
+        self._interrupt_requested.discard(key)
+        if is_resume:
+            self._resume_flags[key] = True
+        if front:
+            self._pending_queue.insert(0, key)
+        else:
+            self._pending_queue.append(key)
+        self._cond.notify_all()
+        return tok, [pid for pid, _ in self._pending_queue]
+
+    def _pending_ids_locked(self) -> list[str]:
+        return [pid for pid, _ in self._pending_queue]
+
+    def _append_log(self, project_id: str, message: str) -> None:
+        ts = time.strftime("%H:%M:%S")
+        line = f"[{ts}] {message}"
+        with self._lock:
+            buf = self._logs.setdefault(project_id, deque(maxlen=150))
+            buf.append(line)
+
+    def get_logs(self, project_id: str) -> list[str]:
+        with self._lock:
+            buf = self._logs.get(project_id)
+            return list(buf) if buf else []
+
+    def enqueue_project(self, project_id: str, front: bool = False) -> None:
+        self._ensure_worker_alive()
+        evs: list[threading.Event] = []
+        renderers: list[Renderer] = []
+        procs: list[Any] = []
+        with self._cond:
+            active_key = self._active_token
+            if active_key and active_key[0] == project_id:
+                active_ev = self._cancel_events.get(active_key)
+                is_alive_unstopped = (
+                    (active_ev is None or not active_ev.is_set())
+                    and (active_key not in self._interrupt_requested)
+                    and (self._run_tokens.get(project_id) == active_key[1])
+                )
+                if is_alive_unstopped:
+                    return
+                evs, renderers, procs = self._collect_project_targets_locked(project_id)
+
+            existing_idx = next(
+                (i for i, (pid, _) in enumerate(self._pending_queue) if pid == project_id),
+                None,
+            )
+            if existing_idx is not None:
+                item = self._pending_queue[existing_idx]
+                ev = self._cancel_events.get(item)
+                if ev is None or not ev.is_set():
+                    if front and existing_idx != 0:
+                        self._pending_queue.pop(existing_idx)
+                        self._pending_queue.insert(0, item)
+                    snapshot = self._pending_ids_locked()
+                    self._cond.notify_all()
+                else:
+                    _, snapshot = self._allocate_queued_item_locked(project_id, front=front)
+            else:
+                _, snapshot = self._allocate_queued_item_locked(project_id, front=front)
+
+        self._kill_targets(evs, renderers, procs)
+        self.db.sync_queue_orders(snapshot)
+
+    def move_to_front(self, project_id: str) -> dict:
+        self._ensure_worker_alive()
+        proj = self.db.get_project(project_id)
+        if not proj:
+            raise KeyError("Проект не найден")
+        needs_db_requeue = False
+        evs: list[threading.Event] = []
+        renderers: list[Renderer] = []
+        procs: list[Any] = []
+
+        with self._cond:
+            active_key = self._active_token
+            if active_key and active_key[0] == project_id:
+                active_ev = self._cancel_events.get(active_key)
+                if (active_ev is None or not active_ev.is_set()) and proj["status"] != "queued":
+                    return self.enrich_project(proj)
+                evs, renderers, procs = self._collect_project_targets_locked(project_id)
+
+            is_res = proj["status"] in ("interrupted", "cancelled", "error", "failed")
+            if is_res:
+                needs_db_requeue = True
+            existing_idx = next(
+                (i for i, (pid, _) in enumerate(self._pending_queue) if pid == project_id),
+                None,
+            )
+            if existing_idx is not None:
+                item = self._pending_queue.pop(existing_idx)
+                self._pending_queue.insert(0, item)
+                self._interrupt_requested.discard(item)
+                ev = self._cancel_events.get(item)
+                if ev is None or ev.is_set():
+                    _, snapshot = self._allocate_queued_item_locked(project_id, front=True, is_resume=is_res)
+                else:
+                    snapshot = self._pending_ids_locked()
+                    self._cond.notify_all()
+            else:
+                _, snapshot = self._allocate_queued_item_locked(project_id, front=True, is_resume=is_res)
+
+        self._kill_targets(evs, renderers, procs)
+        if needs_db_requeue:
+            self.db.update_project(
+                project_id,
+                status="queued",
+                stage="В очереди (#1)",
+                error_text="",
+            )
+        elif proj["status"] == "queued":
+            self.db.update_project(project_id, stage="В очереди (#1)")
+        self.db.sync_queue_orders(snapshot)
+        updated = self.db.get_project(project_id) or proj
+        return self.enrich_project(updated)
+
+    def run_now(self, project_id: str) -> dict:
+        self._ensure_worker_alive()
+        proj = self.db.get_project(project_id)
+        if not proj:
+            raise KeyError("Проект не найден")
+
+        prev_token: tuple[str, int] | None = None
+        kill_evs: list[threading.Event] = []
+        kill_renderers: list[Renderer] = []
+        kill_procs: list[Any] = []
+        needs_db_requeue = proj["status"] != "queued"
+
+        with self._cond:
+            active_key = self._active_token
+            if active_key and active_key[0] == project_id:
+                active_ev = self._cancel_events.get(active_key)
+                if (
+                    (active_ev is None or not active_ev.is_set())
+                    and (active_key not in self._interrupt_requested)
+                    and proj["status"] not in ("queued", "cancelled", "interrupted", "error", "failed")
+                ):
+                    return self.enrich_project(proj)
+                # Текущий запуск этого же project_id завис или уже отменён — принудительно очищаем и перезапускаем
+                evs, rends, procs = self._collect_project_targets_locked(project_id)
+                kill_evs.extend(evs)
+                kill_renderers.extend(rends)
+                kill_procs.extend(procs)
+                prev_token = active_key
+            elif active_key is not None:
+                prev_token = active_key
+                evs, rends, procs = self._collect_project_targets_locked(
+                    active_key[0], mark_interrupted=True
+                )
+                kill_evs.extend(evs)
+                kill_renderers.extend(rends)
+                kill_procs.extend(procs)
+
+            is_res = proj["status"] in ("interrupted", "cancelled", "error", "failed") or bool(proj.get("checkpoint"))
+            _, snapshot = self._allocate_queued_item_locked(
+                project_id, front=True, is_resume=is_res
+            )
+
+        if needs_db_requeue or proj["status"] == "queued":
+            self.db.update_project(
+                project_id,
+                status="queued",
+                stage="Внеочередной запуск…",
+                error_text="",
+            )
+        self.db.sync_queue_orders(snapshot)
+        self._kill_targets(kill_evs, kill_renderers, kill_procs)
+
+        if prev_token is not None and prev_token[0] != project_id:
+            self.db.update_project(
+                prev_token[0],
+                status="interrupted",
+                stage="Прервано — можно продолжить",
+                queue_order=0,
+            )
+
+        if prev_token is not None:
+            deadline = time.monotonic() + 3.0
+            with self._cond:
+                while self._active_token == prev_token:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        break
+                    self._cond.wait(timeout=rem)
+                self._cond.notify_all()
+
+        updated = self.db.get_project(project_id) or proj
+        return self.enrich_project(updated)
+
+    def clear_queued_jobs(self) -> list[str]:
+        with self._cond:
+            active_id = self._active_project_id
+            cleared_ids = [pid for pid, _ in self._pending_queue if pid != active_id]
+            for key in self._pending_queue:
+                if key[0] != active_id:
+                    ev = self._cancel_events.get(key)
+                    if ev is not None:
+                        ev.set()
+            self._pending_queue = [item for item in self._pending_queue if item[0] == active_id]
+            self._cond.notify_all()
+
+        all_queued_db = [
+            p["id"]
+            for p in self.db.list_projects()
+            if p["status"] == "queued" and p["id"] != active_id
+        ]
+        all_cleared = list(dict.fromkeys([*cleared_ids, *all_queued_db]))
+        for pid in all_cleared:
+            self.db.update_project(
+                pid,
+                status="cancelled",
+                stage="Убрано из очереди",
+                queue_order=0,
+            )
+        self.db.sync_queue_orders([])
+        return all_cleared
+
+    def get_queue_snapshot(self) -> dict[str, Any]:
+        with self._cond:
+            active_id = self._active_project_id
+            pending_ids = [pid for pid, _ in self._pending_queue]
+
+        blocking_job: dict[str, Any] | None = None
+        if active_id:
+            ap = self.db.get_project(active_id)
+            if ap and ap["status"] not in NON_BLOCKING_STATUSES:
+                blocking_job = {
+                    "id": ap["id"],
+                    "title": ap["title"],
+                    "status": ap["status"],
+                    "progress": float(ap.get("progress") or 0.0),
+                }
+
+        queued_jobs: list[dict[str, Any]] = []
+        for idx, pid in enumerate(pending_ids, start=1):
+            p = self.db.get_project(pid)
+            if p and p["status"] == "queued":
+                queued_jobs.append({
+                    "id": p["id"],
+                    "title": p["title"],
+                    "status": p["status"],
+                    "progress": float(p.get("progress") or 0.0),
+                    "source_url_or_path": p.get("source_url_or_path") or "",
+                    "queue_position": idx,
+                })
+
+        return {
+            "active_id": active_id,
+            "pending_ids": pending_ids,
+            "queue_total": len(queued_jobs),
+            "blocking_job": blocking_job,
+            "queued_jobs": queued_jobs,
+        }
+
+    def enrich_project(self, proj: dict, snapshot: dict[str, Any] | None = None) -> dict:
+        snap = snapshot or self.get_queue_snapshot()
+        pending_ids = snap["pending_ids"]
+        active_id = snap["active_id"]
+        pid = proj["id"]
+        status = str(proj.get("status") or "")
+
+        if pid == active_id and status not in NON_BLOCKING_STATUSES:
+            queue_position: int | None = 0
+        elif status not in NON_BLOCKING_STATUSES and status != "queued":
+            queue_position = 0
+        elif pid in pending_ids:
+            queue_position = pending_ids.index(pid) + 1
+        elif status == "queued":
+            queue_position = max(1, int(proj.get("queue_order") or 1))
+        else:
+            queue_position = None
+
+        blocking = snap["blocking_job"]
+        if blocking and blocking["id"] == pid:
+            blocking = None
+
+        out = dict(proj)
+        out["queue_position"] = queue_position
+        out["queue_total"] = snap["queue_total"]
+        out["blocking_job"] = blocking
+        return out
+
+    def resume_project(self, project_id: str, restart: bool = False) -> dict | None:
+        self._ensure_worker_alive()
+        proj = self.db.get_project(project_id)
+        if not proj:
+            return None
+
+        kill_evs: list[threading.Event] = []
+        kill_renderers: list[Renderer] = []
+        kill_procs: list[Any] = []
+        with self._cond:
+            if self._active_project_id == project_id:
+                kill_evs, kill_renderers, kill_procs = self._collect_project_targets_locked(project_id)
+        self._kill_targets(kill_evs, kill_renderers, kill_procs)
+
+        if restart:
+            out_dir = _project_out_dir(proj)
+            if out_dir.is_dir():
+                for pat in ("clip_*.mp4", ".staged_*.mp4"):
+                    for f in out_dir.glob(pat):
+                        f.unlink(missing_ok=True)
+                thumbs = out_dir / "thumbs"
+                if thumbs.is_dir():
+                    shutil.rmtree(thumbs, ignore_errors=True)
+            work_dir = _project_work_dir(project_id)
+            if work_dir.is_dir():
+                shutil.rmtree(work_dir, ignore_errors=True)
+            self.db.replace_project_clips(project_id, [])
+            updated = self.db.update_project(
+                project_id,
+                status="queued",
+                stage="Повторный запуск…",
+                progress=0.0,
+                error_text="",
+                source_media_path="",
+                transcript=[],
+                checkpoint={},
+            )
+        else:
+            updated = self.db.update_project(
+                project_id,
+                status="queued",
+                stage="Возобновление с места остановки…",
+                error_text="",
+            )
+
+        with self._cond:
+            _, snapshot = self._allocate_queued_item_locked(
+                project_id, front=False, is_resume=(not restart)
+            )
+        self.db.sync_queue_orders(snapshot)
+        return self.enrich_project(updated or proj)
+
+    def cancel_project(self, project_id: str) -> bool:
+        with self._cond:
+            self._pending_queue = [(pid, t) for pid, t in self._pending_queue if pid != project_id]
+            evs, renderers, procs = self._collect_project_targets_locked(
+                project_id, mark_interrupted=False
+            )
+            # Инвалидируем текущий run_token, чтобы старый поток не мог перезаписать финальный статус или мешать новому resume
+            self._run_tokens[project_id] = self._run_tokens.get(project_id, 0) + 1
+            snapshot = self._pending_ids_locked()
+            self._cond.notify_all()
+        self.db.sync_queue_orders(snapshot)
+        self._kill_targets(evs, renderers, procs)
+        proj = self.db.get_project(project_id)
+        if proj and proj["status"] not in NON_BLOCKING_STATUSES:
+            self.db.update_project(project_id, status="cancelled", stage="Отменено", queue_order=0)
+            return True
+        return False
+
+    def _worker_loop(self) -> None:
+        while True:
+            try:
+                with self._cond:
+                    while not self._pending_queue:
+                        self._active_project_id = None
+                        self._active_token = None
+                        self._cond.notify_all()
+                        self._cond.wait()
+                    key = self._pending_queue.pop(0)
+                    project_id, run_token = key
+                    snapshot = self._pending_ids_locked()
+                    self._active_project_id = project_id
+                    self._active_token = key
+                    self._cond.notify_all()
+                self.db.sync_queue_orders(snapshot)
+                try:
+                    self._run_project(project_id, run_token)
+                except Exception:
+                    log.exception("Сбой в очереди проектов (%s)", project_id)
+                finally:
+                    with self._cond:
+                        if self._active_token == (project_id, run_token):
+                            self._active_project_id = None
+                            self._active_token = None
+                        self._cond.notify_all()
+            except BaseException:
+                log.exception("Критическое исключение в цикле очереди studio-proj, продолжаю работу")
+                time.sleep(0.2)
+
+    def _run_project(self, project_id: str, run_token: int) -> None:
+        key = (project_id, run_token)
+
+        def is_stale() -> bool:
+            with self._cond:
+                return self._run_tokens.get(project_id) != run_token
+
+        if is_stale():
+            return
+
+        proj = self.db.get_project(project_id)
+        if not proj or proj["status"] in ("cancelled", "ready"):
+            return
+
+        with self._cond:
+            cancel_event = self._cancel_events.setdefault(key, threading.Event())
+            renderer = Renderer(
+                register_process=lambda p: self.register_process(project_id, p, run_token=run_token),
+                unregister_process=lambda p: self.unregister_process(project_id, p, run_token=run_token),
+            )
+            self._renderers[key] = renderer
+            interrupted_before_start = key in self._interrupt_requested
+
+        if is_stale():
+            return
+
+        if interrupted_before_start:
+            with self._cond:
+                self._interrupt_requested.discard(key)
+            if not is_stale():
+                self.db.update_project(project_id, status="interrupted", stage="Прервано — можно продолжить", queue_order=0)
+            return
+
+        if cancel_event.is_set():
+            if not is_stale():
+                self.db.update_project(project_id, status="cancelled", stage="Отменено", queue_order=0)
+            return
+
+        try:
+            sysinfo = check_system()
+            out_dir = _project_out_dir(proj)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            work_dir = _project_work_dir(project_id)
+            work_dir.mkdir(parents=True, exist_ok=True)
+            with self._cond:
+                is_resume = bool(self._resume_flags.pop(key, False)) or bool(proj.get("checkpoint"))
+            cp = dict(proj.get("checkpoint") or {})
+            if not cp.get("downloaded") and proj.get("source_media_path"):
+                sm = Path(str(proj["source_media_path"]))
+                if sm.is_file() and sm.stat().st_size > 0 and not sm.name.endswith((".part", ".ytdl")):
+                    cp["downloaded"] = True
+                    cp["media_path"] = str(sm)
+            if cp.get("transcribed") and not cp.get("words"):
+                cp["words"] = self.db.get_project_transcript(project_id)
+
+            job_cfg = build_job_config(
+                proj["source_url_or_path"],
+                proj["config"],
+                sysinfo,
+                out_dir,
+            )
+            self._append_log(
+                project_id,
+                "Возобновление нарезки с сохранённого чекпоинта…" if is_resume else "Запуск задачи нарезки…",
+            )
+            if is_stale():
+                return
+            self.db.update_project(
+                project_id,
+                status="running",
+                stage="Возобновление…" if is_resume else "Запуск…",
+                progress=max(0.05, float(proj.get("progress") or 0.05)) if is_resume else 0.05,
+                queue_order=0,
+            )
+
+            last_db_ts = 0.0
+            last_db_frac = 0.05
+            last_db_prefix = ""
+
+            def on_progress(stage: str, fraction: float | None) -> None:
+                nonlocal last_db_ts, last_db_frac, last_db_prefix
+                if cancel_event.is_set() or is_stale():
+                    return
+                now = time.monotonic()
+                frac = float(fraction) if fraction is not None else None
+                prefix = stage.split("(", 1)[0].split(":", 1)[0].strip()
+                major_jump = frac is not None and (frac >= 0.99 or abs(frac - last_db_frac) >= 0.04)
+                if (now - last_db_ts) < 0.35 and prefix == last_db_prefix and not major_jump:
+                    return
+                fields: dict[str, Any] = {"stage": stage}
+                if frac is not None:
+                    fields["progress"] = round(frac, 4)
+                    last_db_frac = frac
+                last_db_ts = now
+                last_db_prefix = prefix
+                self.db.update_project(project_id, **fields)
+
+            def on_checkpoint(cp_state: dict) -> None:
+                if is_stale():
+                    return
+                updates: dict[str, Any] = {}
+                if cp_state.get("media_path"):
+                    updates["source_media_path"] = str(cp_state["media_path"])
+                if isinstance(cp_state.get("words"), list) and cp_state["words"]:
+                    updates["transcript"] = cp_state["words"]
+                slim_cp = {k: v for k, v in cp_state.items() if k != "words"}
+                updates["checkpoint"] = slim_cp
+                self.db.update_project(project_id, **updates)
+
+            def on_plan_ready(video_path: Path, metas: list[dict], words: list, segments: list, clip_sources: list[Path] | None) -> None:
+                if cancel_event.is_set() or is_stale():
+                    return
+                full_transcript = [
+                    {"word": w.text, "start": round(w.start, 3), "end": round(w.end, 3)}
+                    for w in words
+                ]
+                self.db.update_project(
+                    project_id,
+                    source_media_path=str(video_path),
+                    transcript=full_transcript,
+                )
+                existing_by_idx = (
+                    {c["index_num"]: c for c in self.db.list_clips(project_id)}
+                    if is_resume
+                    else {}
+                )
+                items: list[dict] = []
+                for i, meta in enumerate(metas):
+                    s_orig = float(meta["start"])
+                    e_orig = float(meta["end"])
+                    prev = existing_by_idx.get(i)
+                    prev_ready = bool(
+                        prev
+                        and prev.get("status") == "ready"
+                        and prev.get("mp4_path")
+                        and Path(str(prev["mp4_path"])).is_file()
+                    )
+                    # Храним слова с запасом ±10 с для последующего расширения границ в редакторе
+                    clip_words = (
+                        prev.get("words")
+                        if prev_ready and prev and prev.get("words")
+                        else [
+                            {"word": w.text, "start": round(w.start, 3), "end": round(w.end, 3)}
+                            for w in words
+                            if w.start < e_orig + 10.0 and w.end > s_orig - 10.0
+                        ]
+                    )
+                    seg = segments[i]
+                    src_media = str(clip_sources[i]) if clip_sources else str(video_path)
+                    clip_ov = dict(prev.get("overrides") or {}) if prev_ready and prev else {}
+                    if meta.get("top_badge"):
+                        clip_ov.setdefault("top_badge", str(meta["top_badge"]))
+                    items.append({
+                        "index_num": i,
+                        "title": (prev.get("title") if prev_ready and prev else None) or meta.get("title") or f"Клип #{i + 1}",
+                        "start_sec": s_orig,
+                        "end_sec": e_orig,
+                        "duration_sec": float(meta.get("duration") or (e_orig - s_orig)),
+                        "virality_score": meta.get("score"),
+                        "tags": (prev.get("tags") if prev_ready and prev else None) or [],
+                        "words": clip_words,
+                        "overrides": clip_ov,
+                        "source_media_path": src_media,
+                        "rel_start_sec": float(seg.start),
+                        "rel_end_sec": float(seg.end),
+                        "status": "ready" if prev_ready else "rendering",
+                        "mp4_path": str(prev["mp4_path"]) if prev_ready and prev else "",
+                        "thumb_path": str(prev.get("thumb_path") or "") if prev_ready and prev else "",
+                        "banner_window": meta.get("banner_window"),
+                    })
+                if existing_by_idx and len(existing_by_idx) == len(items):
+                    for it in items:
+                        prev = existing_by_idx.get(it["index_num"])
+                        if prev and it["status"] != "ready":
+                            self.db.update_clip(
+                                prev["id"],
+                                source_media_path=it["source_media_path"],
+                                rel_start_sec=it["rel_start_sec"],
+                                rel_end_sec=it["rel_end_sec"],
+                                status="rendering",
+                                banner_window=it["banner_window"],
+                                error_text="",
+                            )
+                else:
+                    self.db.replace_project_clips(project_id, items)
+
+            def on_clip_done(meta: dict, mp4_path: Path) -> None:
+                idx = int(meta["index"])
+                clip = self.db.get_clip_by_index(project_id, idx)
+                if not clip:
+                    return
+                thumb_path = out_dir / "thumbs" / f"clip_{idx + 1:03d}.png"
+                thumb = (
+                    clip["thumb_path"]
+                    if clip.get("thumb_path") and Path(str(clip["thumb_path"])).is_file()
+                    else _make_thumb(sysinfo.ffmpeg, mp4_path, thumb_path, float(meta.get("duration") or 10.0))
+                )
+                self.db.update_clip(
+                    clip["id"],
+                    status="ready",
+                    mp4_path=str(mp4_path),
+                    thumb_path=thumb,
+                    error_text="",
+                )
+                cur_proj = self.db.get_project(project_id)
+                cur_cp = dict((cur_proj or {}).get("checkpoint") or {})
+                done_indices = sorted(set(int(x) for x in (cur_cp.get("rendered_indices") or [])) | {idx})
+                cur_cp["rendered_indices"] = done_indices
+                self.db.update_project(project_id, checkpoint=cur_cp)
+
+            def _on_log(msg: str) -> None:
+                log.info("[%s] %s", project_id, msg)
+                self._append_log(project_id, msg)
+
+            def on_webcam_detected(reg: tuple[float, float, float, float]) -> None:
+                cur = self.db.get_project(project_id)
+                if not cur:
+                    return
+                new_cfg = dict(cur.get("config") or {})
+                new_cfg["webcam_region"] = [round(float(v), 4) for v in reg]
+                new_cfg["webcam_locked"] = True
+                self.db.update_project(project_id, config=new_cfg)
+
+            run_job(
+                job_cfg,
+                on_progress=on_progress,
+                on_clip_done=on_clip_done,
+                cancel_event=cancel_event,
+                log=_on_log,
+                renderer=renderer,
+                on_plan_ready=on_plan_ready,
+                on_webcam_detected=on_webcam_detected,
+                checkpoint=cp,
+                on_checkpoint=on_checkpoint,
+                work_dir=work_dir,
+                skip_existing_clips=is_resume,
+                register_process=lambda p: self.register_process(project_id, p, run_token=run_token),
+                unregister_process=lambda p: self.unregister_process(project_id, p, run_token=run_token),
+            )
+            if not is_stale() and not cancel_event.is_set():
+                self._append_log(project_id, "Готово!")
+                self.db.update_project(project_id, status="ready", stage="Готово", progress=1.0, queue_order=0)
+        except (CancelledError, DownloadCancelled):
+            with self._cond:
+                interrupted = key in self._interrupt_requested
+                self._interrupt_requested.discard(key)
+                stale = self._run_tokens.get(project_id) != run_token
+            if stale:
+                log.info("[%s] Старая отменённая задача (token=%s) завершена без перезаписи нового запуска", project_id, run_token)
+            elif interrupted:
+                self._append_log(project_id, "Задача приостановлена — чекпоинт сохранён, можно продолжить.")
+                self.db.update_project(
+                    project_id,
+                    status="interrupted",
+                    stage="Прервано — можно продолжить",
+                    queue_order=0,
+                )
+            else:
+                self._append_log(project_id, "Задача отменена.")
+                self.db.update_project(project_id, status="cancelled", stage="Отменено", queue_order=0)
+        except Exception as exc:
+            from core import downloader as _dl
+
+            with self._cond:
+                interrupted = key in self._interrupt_requested
+                self._interrupt_requested.discard(key)
+                stale = self._run_tokens.get(project_id) != run_token
+            if stale:
+                log.info("[%s] Старый запуск (token=%s) завершился ошибкой после перезапуска — игнорирую", project_id, run_token)
+            elif interrupted:
+                self._append_log(project_id, "Задача приостановлена — чекпоинт сохранён, можно продолжить.")
+                self.db.update_project(
+                    project_id,
+                    status="interrupted",
+                    stage="Прервано — можно продолжить",
+                    queue_order=0,
+                )
+            else:
+                log.exception("Ошибка нарезки проекта %s", project_id)
+                tb_str = traceback.format_exc()
+                write_last_error_log(
+                    project_id=project_id,
+                    title=str(proj.get("title") or ""),
+                    source=str(proj.get("source_url_or_path") or ""),
+                    mode=f"{proj.get('source_mode') or 'video'}/{(proj.get('config') or {}).get('mode') or ''}",
+                    tb_text=tb_str,
+                )
+                self._append_log(project_id, f"Ошибка: {exc}")
+                err_msg = str(exc)[:600]
+                if isinstance(exc, _dl.YouTubeBotCheckError) or getattr(exc, "code", "") == "youtube_auth_required":
+                    err_msg = f"[youtube_auth_required] {err_msg}"
+                self.db.update_project(project_id, status="error", stage="Ошибка", error_text=err_msg, queue_order=0)
+        finally:
+            with self._cond:
+                self._interrupt_requested.discard(key)
+                self._renderers.pop(key, None)
+                self._cancel_events.pop(key, None)
+                self._active_procs.pop(key, None)
+                self._resume_flags.pop(key, None)
+                self._cond.notify_all()
+
+    def rerender_clip_async(self, clip_id: str, overrides: dict | None = None) -> dict:
+        clip = self.db.get_clip(clip_id)
+        if not clip:
+            raise KeyError("Клип не найден")
+        merged_overrides = dict(clip.get("overrides") or {})
+        if overrides:
+            merged_overrides.update(overrides)
+        updated = self.db.update_clip(clip_id, status="rendering", overrides=merged_overrides, error_text="")
+        self._light_pool.submit(self._do_rerender_clip, clip_id)
+        return updated
+
+    def _do_rerender_clip(self, clip_id: str) -> None:
+        clip = self.db.get_clip(clip_id)
+        if not clip:
+            return
+        proj = self.db.get_project(clip["project_id"])
+        if not proj:
+            return
+        try:
+            sysinfo = check_system()
+            src_media = Path(clip["source_media_path"] or proj["source_media_path"] or proj["source_url_or_path"])
+            if not src_media.is_file():
+                raise FileNotFoundError(f"Исходник для перерендера не найден: {src_media}")
+
+            job_cfg = build_job_config(
+                str(src_media),
+                proj["config"],
+                sysinfo,
+                _project_out_dir(proj),
+                overrides=clip.get("overrides") or {},
+            )
+            found_reg = _maybe_autodetect_split(job_cfg, src_media, sysinfo.ffmpeg)
+            if found_reg is not None:
+                cur_ov = dict(clip.get("overrides") or {})
+                cur_ov["webcam_region"] = list(found_reg)
+                cur_ov["webcam_locked"] = True
+                self.db.update_clip(clip_id, overrides=cur_ov)
+            rel_start = float(clip["rel_start_sec"])
+            rel_end = float(clip["rel_end_sec"])
+            clip_start_orig = float(clip["start_sec"])
+            clip_end_orig = float(clip["end_sec"])
+            time_offset = rel_start - clip_start_orig
+            clip_dur = max(0.2, rel_end - rel_start)
+            censor_intervals = [
+                (
+                    max(0.0, float(w["start"]) - clip_start_orig),
+                    min(clip_dur, float(w["end"]) - clip_start_orig),
+                )
+                for w in (clip.get("words") or [])
+                if w.get("censored")
+                and float(w["end"]) > clip_start_orig
+                and float(w["start"]) < clip_end_orig
+            ]
+
+            work_dir = paths.TEMP_DIR / "studio_rerender" / f"{clip_id}_{secrets.token_hex(3)}"
+            work_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                clip_ov = clip.get("overrides") or {}
+                ass_path, fonts_dir = _build_clip_ass(
+                    clip.get("words") or [],
+                    rel_start,
+                    rel_end,
+                    work_dir / "sub.ass",
+                    job_cfg,
+                    time_offset=time_offset,
+                    top_badge=str(clip_ov.get("top_badge") or "") or None,
+                )
+                pre_crop = None
+                if job_cfg.movie_autocrop:
+                    cp_crop = str((proj.get("checkpoint") or {}).get("pre_crop") or "").strip()
+                    pre_crop = cp_crop or processor.detect_letterbox_crop(sysinfo.ffmpeg, sysinfo.ffprobe, src_media)
+                timed_plans = None
+                if job_cfg.banner is not None and job_cfg.banner_mode == "timed":
+                    dur, _ = processor.probe_banner_media(sysinfo.ffprobe, job_cfg.banner.path)
+                    local_words = [
+                        (float(w["start"]) - clip_start_orig, float(w["end"]) - clip_start_orig)
+                        for w in (clip.get("words") or [])
+                        if not w.get("hidden")
+                        and float(w["end"]) > clip_start_orig
+                        and float(w["start"]) < clip_end_orig
+                    ]
+                    win, _ = banner_timing.compute_timed_banner_window(clip_dur, dur, local_words)
+                    timed_plans = [win]
+
+                rendered = render_clips(
+                    sysinfo.ffmpeg,
+                    src_media,
+                    [splitter.Segment(rel_start, rel_end)],
+                    work_dir,
+                    job_cfg.crop_mode,
+                    job_cfg.encoder,
+                    banner=job_cfg.banner,
+                    subtitle_paths=[ass_path] if ass_path else None,
+                    fonts_dir=fonts_dir,
+                    split=job_cfg.split,
+                    banner_mode=job_cfg.banner_mode,
+                    timed_plans=timed_plans,
+                    duck_volume=job_cfg.banner_duck_volume,
+                    workers=job_cfg.render_workers,
+                    ffmpeg_threads=job_cfg.ffmpeg_threads,
+                    ffmpeg_preset=job_cfg.ffmpeg_preset,
+                    below_normal=job_cfg.below_normal,
+                    censor_intervals_list=[censor_intervals] if censor_intervals else None,
+                    pre_crop=pre_crop,
+                    retention_preset=job_cfg.retention_preset,
+                    retention_cache_dir=_project_work_dir(proj["id"]) / "retention_bg",
+                    audio_stream_index=job_cfg.audio_stream_index,
+                )
+                out_dir = _project_out_dir(proj)
+                out_dir.mkdir(parents=True, exist_ok=True)
+                target = out_dir / f"clip_{int(clip['index_num']) + 1:03d}_v{int(time.time())}.mp4"
+                shutil.move(str(rendered[0]), str(target))
+            finally:
+                shutil.rmtree(work_dir, ignore_errors=True)
+
+            thumb_path = out_dir / "thumbs" / f"clip_{int(clip['index_num']) + 1:03d}.png"
+            thumb = _make_thumb(sysinfo.ffmpeg, target, thumb_path, rel_end - rel_start)
+            self.db.update_clip(
+                clip_id,
+                status="ready",
+                mp4_path=str(target),
+                thumb_path=thumb or clip.get("thumb_path", ""),
+                error_text="",
+            )
+        except Exception as exc:
+            log.exception("Ошибка перерендера клипа %s", clip_id)
+            write_last_error_log(
+                project_id=str(proj.get("id") or clip_id),
+                title=str(clip.get("title") or ""),
+                source=str(clip.get("source_media_path") or ""),
+                mode="rerender",
+                tb_text=traceback.format_exc(),
+            )
+            self.db.update_clip(clip_id, status="error", error_text=str(exc)[:500])
+
+    def test_render_preview(
+        self,
+        clip_id: str | None,
+        source: str | None,
+        config_dict: dict,
+        start_sec: float | None = None,
+    ) -> dict:
+        """Быстрый 5-секундный тест-рендер выбранного клипа или исходника в FFmpeg."""
+        sysinfo = check_system()
+        merged_cfg = merge_studio_config(config_dict)
+        preview_dir = paths.TEMP_DIR / "studio_previews"
+        preview_dir.mkdir(parents=True, exist_ok=True)
+
+        if clip_id:
+            clip = self.db.get_clip(clip_id)
+            if not clip:
+                raise KeyError("Клип не найден")
+            proj = self.db.get_project(clip["project_id"])
+            merged_cfg = merge_studio_config(proj["config"] if proj else {}, config_dict)
+            src_media = Path(clip["source_media_path"] or (proj["source_media_path"] if proj else "") or "")
+            if not src_media.is_file():
+                raise FileNotFoundError("Исходник клипа не найден на диске")
+            rel_start = float(clip["rel_start_sec"])
+            rel_end = min(float(clip["rel_end_sec"]), rel_start + 5.0)
+            time_offset = rel_start - float(clip["start_sec"])
+            words_data = clip.get("words") or []
+        else:
+            raw_src = (source or "").strip()
+            if not raw_src:
+                raise ValueError("Укажите локальный файл или выберите готовый клип для тест-рендера")
+            src_media = Path(raw_src)
+            if not src_media.is_file():
+                raise ValueError("Тест-рендер без готового клипа поддерживается для локального видеофайла")
+            total_dur = splitter.probe_duration(sysinfo.ffprobe, src_media)
+            rel_start = min(max(0.0, float(start_sec if start_sec is not None else 10.0)), max(0.0, total_dur - 1.0))
+            rel_end = min(total_dur, rel_start + 5.0)
+            time_offset = 0.0
+            words_data = [
+                {"word": "Пример", "start": rel_start + 0.2, "end": rel_start + 1.0},
+                {"word": "живых", "start": rel_start + 1.1, "end": rel_start + 2.0},
+                {"word": "субтитров", "start": rel_start + 2.1, "end": rel_start + 3.4},
+                {"word": "Vas Clipper", "start": rel_start + 3.5, "end": rel_start + 4.8},
+            ]
+
+        job_cfg = build_job_config(str(src_media), merged_cfg, sysinfo, preview_dir)
+        found_reg = _maybe_autodetect_split(job_cfg, src_media, sysinfo.ffmpeg)
+        work_dir = preview_dir / f"work_{secrets.token_hex(4)}"
+        work_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            ass_path, fonts_dir = _build_clip_ass(
+                words_data, rel_start, rel_end, work_dir / "sub.ass", job_cfg, time_offset=time_offset
+            )
+            timed_plans = [(0.5, min(rel_end - rel_start, 4.5))] if (job_cfg.banner and job_cfg.banner_mode == "timed") else None
+            preview_cens = [
+                (
+                    max(0.0, float(w["start"]) + time_offset - rel_start),
+                    min(rel_end - rel_start, float(w["end"]) + time_offset - rel_start),
+                )
+                for w in (words_data or [])
+                if w.get("censored")
+                and (float(w["end"]) + time_offset) > rel_start
+                and (float(w["start"]) + time_offset) < rel_end
+            ]
+            rendered = render_clips(
+                sysinfo.ffmpeg,
+                src_media,
+                [splitter.Segment(rel_start, rel_end)],
+                work_dir,
+                job_cfg.crop_mode,
+                job_cfg.encoder,
+                banner=job_cfg.banner,
+                subtitle_paths=[ass_path] if ass_path else None,
+                fonts_dir=fonts_dir,
+                split=job_cfg.split,
+                banner_mode=job_cfg.banner_mode,
+                timed_plans=timed_plans,
+                duck_volume=job_cfg.banner_duck_volume,
+                workers=job_cfg.render_workers,
+                ffmpeg_threads=job_cfg.ffmpeg_threads,
+                ffmpeg_preset=job_cfg.ffmpeg_preset,
+                below_normal=job_cfg.below_normal,
+                censor_intervals_list=[preview_cens] if preview_cens else None,
+                retention_preset=job_cfg.retention_preset,
+                retention_cache_dir=preview_dir / "retention_bg",
+                audio_stream_index=job_cfg.audio_stream_index,
+            )
+            filename = f"preview_{secrets.token_hex(4)}.mp4"
+            final = preview_dir / filename
+            shutil.move(str(rendered[0]), str(final))
+            return {
+                "filename": filename,
+                "preview_url": f"/api/media/preview/{filename}",
+                "duration": rel_end - rel_start,
+                "webcam_region": list(found_reg) if found_reg is not None else None,
+            }
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+    # --------------------------------------------------------- batch reels
+    def start_batch_reels(
+        self,
+        items: list[dict[str, Any]],
+        account_id: str | None = None,
+        caption_mode: str = "template",
+        hashtags_template: str = "#reels #видео",
+        force: bool = False,
+        pause_sec: float = 1.5,
+    ) -> dict[str, Any]:
+        job_id = secrets.token_hex(6)
+        ev = threading.Event()
+        job_items = [
+            {
+                "clip_id": str(it["clip_id"]),
+                "scheduled_at": str(it.get("scheduled_at") or ""),
+                "caption": str(it.get("caption") or ""),
+                "status": "pending",
+                "error": "",
+                "post_id": "",
+            }
+            for it in items
+        ]
+        state = {
+            "job_id": job_id,
+            "status": "running",
+            "total": len(job_items),
+            "done": 0,
+            "failed": 0,
+            "skipped": 0,
+            "current_clip_id": None,
+            "account_id": account_id or "",
+            "items": job_items,
+        }
+        with self._lock:
+            self._batch_jobs[job_id] = state
+            self._batch_cancels[job_id] = ev
+
+        threading.Thread(
+            target=self._run_batch_reels,
+            args=(job_id, account_id, caption_mode, hashtags_template, force, float(pause_sec)),
+            daemon=True,
+            name=f"batch-reels-{job_id}",
+        ).start()
+        return self.get_batch_status(job_id) or state
+
+    def get_batch_status(self, job_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            st = self._batch_jobs.get(job_id)
+            if not st:
+                return None
+            return {
+                **st,
+                "items": [dict(x) for x in st["items"]],
+            }
+
+    def cancel_batch_job(self, job_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            ev = self._batch_cancels.get(job_id)
+            st = self._batch_jobs.get(job_id)
+        if ev is not None:
+            ev.set()
+        if st is None:
+            return None
+        return self.get_batch_status(job_id)
+
+    @staticmethod
+    def _already_scheduled_reels(clip: dict) -> bool:
+        for rec in clip.get("published") or []:
+            if (
+                "instagram" in (rec.get("platforms") or [])
+                and rec.get("status") != "error"
+            ):
+                return True
+        return False
+
+    def _build_batch_caption(
+        self,
+        clip: dict,
+        explicit_caption: str,
+        caption_mode: str,
+        hashtags_template: str,
+    ) -> str:
+        if explicit_caption.strip():
+            return explicit_caption.strip()
+        title = str(clip.get("title") or f"Клип #{int(clip.get('index_num', 0)) + 1}").strip()
+        tags = (hashtags_template or "").strip()
+        if caption_mode == "ai":
+            cfg = ai.load_config()
+            if ai.has_key(cfg):
+                transcript = " ".join(str(w.get("word") or "") for w in (clip.get("words") or []))
+                return ai.generate_social_caption(title, transcript, cfg=cfg)
+        if caption_mode == "title":
+            return title or tags or "#reels"
+        return f"{title}\n{tags}".strip() if (title and tags) else (title or tags or "#reels")
+
+    def _run_batch_reels(
+        self,
+        job_id: str,
+        account_id: str | None,
+        caption_mode: str,
+        hashtags_template: str,
+        force: bool,
+        pause_sec: float,
+    ) -> None:
+        with self._lock:
+            ev = self._batch_cancels[job_id]
+            state = self._batch_jobs[job_id]
+            total = len(state["items"])
+
+        resolved_account = (account_id or "").strip()
+        if not resolved_account:
+            try:
+                ig = publisher.instagram_accounts()
+                if ig:
+                    resolved_account = str(ig[0].get("_id") or ig[0].get("id") or "")
+            except Exception as exc:
+                log.warning("Не удалось получить Instagram-аккаунт для батча %s: %s", job_id, exc)
+
+        cancelled = False
+        for idx in range(total):
+            if ev.is_set():
+                cancelled = True
+                break
+            with self._lock:
+                it = state["items"][idx]
+                clip_id = it["clip_id"]
+                sched_raw = it["scheduled_at"]
+                explicit_cap = it["caption"]
+                state["current_clip_id"] = clip_id
+                it["status"] = "uploading"
+
+            clip = self.db.get_clip(clip_id)
+            if not clip or not clip.get("mp4_path") or not Path(clip["mp4_path"]).is_file():
+                with self._lock:
+                    state["items"][idx]["status"] = "error"
+                    state["items"][idx]["error"] = "Файл клипа не найден"
+                    state["failed"] += 1
+                continue
+
+            if not force and self._already_scheduled_reels(clip):
+                with self._lock:
+                    state["items"][idx]["status"] = "skipped"
+                    state["skipped"] += 1
+                continue
+
+            if not resolved_account:
+                with self._lock:
+                    state["items"][idx]["status"] = "error"
+                    state["items"][idx]["error"] = "Не выбран Instagram-аккаунт в Zernio"
+                    state["failed"] += 1
+                continue
+
+            try:
+                sched_dt = publisher.parse_schedule_at(sched_raw)
+                caption = self._build_batch_caption(clip, explicit_cap, caption_mode, hashtags_template)
+                res = publisher.publish_clip(
+                    Path(clip["mp4_path"]),
+                    [resolved_account],
+                    caption,
+                    schedule_at=sched_dt,
+                )
+                post_id = str(res.get("_id") or res.get("id") or "")
+                sched_iso = (
+                    sched_dt.astimezone(timezone.utc).isoformat(timespec="seconds")
+                    if sched_dt
+                    else None
+                )
+                history = list(clip.get("published") or [])
+                history.append({
+                    "platforms": ["instagram"],
+                    "account_id": resolved_account,
+                    "scheduled_at": sched_iso,
+                    "post_id": post_id,
+                    "caption": caption,
+                    "status": "scheduled" if sched_iso else "published",
+                    "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                })
+                self.db.update_clip(clip_id, published=history)
+                with self._lock:
+                    state["items"][idx]["status"] = "scheduled"
+                    state["items"][idx]["post_id"] = post_id
+                    state["done"] += 1
+            except Exception as exc:
+                err_txt = str(exc)[:300]
+                history = list(clip.get("published") or [])
+                history.append({
+                    "platforms": ["instagram"],
+                    "account_id": resolved_account,
+                    "scheduled_at": sched_raw or None,
+                    "post_id": "",
+                    "status": "error",
+                    "error": err_txt,
+                    "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                })
+                self.db.update_clip(clip_id, published=history)
+                with self._lock:
+                    state["items"][idx]["status"] = "error"
+                    state["items"][idx]["error"] = err_txt
+                    state["failed"] += 1
+
+            if idx < total - 1 and pause_sec > 0:
+                if ev.wait(pause_sec):
+                    cancelled = True
+                    break
+
+        with self._lock:
+            state["current_clip_id"] = None
+            state["status"] = "cancelled" if (cancelled or ev.is_set()) else "done"
