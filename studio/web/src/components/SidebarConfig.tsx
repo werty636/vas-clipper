@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import type { AssetsInfo, HealthInfo, Preset, RetentionPreset, StudioConfig } from "../types";
 import { HelpTip } from "./HelpTip";
+import { PresetsPanel } from "./PresetsPanel";
 import { FX_GROUP, FX_GROUPS, FxGlyph } from "./FxGlyph";
 
 const FALLBACK_RETENTION_PRESETS: RetentionPreset[] = [
@@ -43,7 +44,8 @@ interface Props {
   onOpenBannersFolder: () => Promise<void>;
   presets: Preset[];
   onSavePreset: (name: string) => Promise<void>;
-  onApplyPreset: (preset: Preset) => void;
+  onApplyStyle: (style: Partial<StudioConfig>, name: string) => void;
+  onImportPresets: (items: Array<{ name: string; config: Partial<StudioConfig> }>) => Promise<number>;
   onDeletePreset: (id: string) => Promise<void>;
   onAutoWebcam: () => Promise<void>;
   onOpenWebcamPicker: () => void;
@@ -53,14 +55,15 @@ interface Props {
   health: HealthInfo | null;
 }
 
-type PanelId = "fx" | "crop" | "subs" | "banner" | "text";
+type PanelId = "fx" | "crop" | "subs" | "banner" | "text" | "presets";
 
 const PANELS: { id: PanelId; label: string; title: string }[] = [
   { id: "fx", label: "Залипайки", title: "Эффекты и залипайки" },
   { id: "crop", label: "Кадр", title: "Формат кадра 9:16" },
   { id: "subs", label: "Субтитры", title: "Субтитры" },
   { id: "banner", label: "Баннер", title: "Баннер" },
-  { id: "text", label: "Хук и стили", title: "Хук и пресеты" },
+  { id: "text", label: "Хук", title: "Заголовок-хук" },
+  { id: "presets", label: "Пресеты", title: "Пресеты оформления" },
 ];
 
 function Section({ title, open, children }: { title?: string; open: boolean; children: React.ReactNode }) {
@@ -84,7 +87,8 @@ export const SidebarConfig: React.FC<Props> = ({
   onOpenBannersFolder,
   presets,
   onSavePreset,
-  onApplyPreset,
+  onApplyStyle,
+  onImportPresets,
   onDeletePreset,
   onAutoWebcam,
   onOpenWebcamPicker,
@@ -94,8 +98,6 @@ export const SidebarConfig: React.FC<Props> = ({
   health,
 }) => {
   const [panel, setPanel] = useState<PanelId>("fx");
-  const [presetName, setPresetName] = useState("");
-  const [presetErr, setPresetErr] = useState("");
   const [bannerBusy, setBannerBusy] = useState(false);
   const [bannerErr, setBannerErr] = useState("");
   const bannerInputRef = useRef<HTMLInputElement | null>(null);
@@ -145,7 +147,7 @@ export const SidebarConfig: React.FC<Props> = ({
         ))}
         <div className="nav-version">
           <Info />
-          <span>Vas Clipper<br />v{health?.app_version || "3.0.0"}</span>
+          <span>Vas Clipper<br />v{health?.app_version || "3.1.0"}</span>
         </div>
       </nav>
 
@@ -757,68 +759,15 @@ export const SidebarConfig: React.FC<Props> = ({
             )}
           </Section>
 
-          <Section title="Пресеты оформления" open={panel === "text"}>
-            <div className="flex gap-1.5 pt-1">
-              <input
-                type="text"
-                value={presetName}
-                onChange={(e) => setPresetName(e.target.value)}
-                placeholder="Имя канала / стиля"
-                className="flex-1 bg-[#0c0c0e] border border-[#27282c] rounded-lg px-2.5 py-1.5 text-xs text-slate-100"
-              />
-              <button
-                type="button"
-                onClick={async () => {
-                  if (!presetName.trim()) return;
-                  setPresetErr("");
-                  try {
-                    await onSavePreset(presetName.trim());
-                    setPresetName("");
-                  } catch (e) {
-                    setPresetErr((e as Error).message);
-                  }
-                }}
-                className="px-2.5 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-500 text-xs font-medium text-ink"
-              >
-                Сохранить
-              </button>
-            </div>
-            {presetErr && <p className="text-[11px] text-red-400">{presetErr}</p>}
-            {presets.length === 0 ? (
-              <p className="text-[11px] text-slate-500">Сохранённых пресетов пока нет.</p>
-            ) : (
-              <div className="space-y-1 max-h-36 overflow-y-auto">
-                {presets.map((p) => (
-                  <div
-                    key={p.id}
-                    className="flex items-center justify-between gap-1 bg-[#0c0c0e] border border-[#27282c] rounded-lg px-2 py-1.5"
-                  >
-                    <button
-                      type="button"
-                      onClick={() => onApplyPreset(p)}
-                      className="flex-1 text-left text-xs text-slate-200 hover:text-violet-300 truncate"
-                    >
-                      {p.name}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        setPresetErr("");
-                        try {
-                          await onDeletePreset(p.id);
-                        } catch (e) {
-                          setPresetErr((e as Error).message);
-                        }
-                      }}
-                      className="text-slate-500 hover:text-red-400 p-0.5"
-                      title="Удалить пресет"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                ))}
-              </div>
-            )}
+          <Section open={panel === "presets"}>
+            <PresetsPanel
+              presets={presets}
+              config={config}
+              onSave={onSavePreset}
+              onApplyStyle={onApplyStyle}
+              onDelete={onDeletePreset}
+              onImport={onImportPresets}
+            />
           </Section>
         </div>
       </aside>

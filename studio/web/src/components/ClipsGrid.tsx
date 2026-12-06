@@ -26,7 +26,8 @@ import {
   Zap,
 } from "lucide-react";
 import { api, isYoutubeAuthError } from "../api";
-import type { AudioTrackInfo, Clip, Project, QueuedJobSummary, StudioConfig } from "../types";
+import type { AudioTrackInfo, Clip, Preset, Project, QueuedJobSummary, StudioConfig } from "../types";
+import { allPresetOptions, pickStyle } from "../presets";
 import { HelpTip } from "./HelpTip";
 
 interface Props {
@@ -35,6 +36,8 @@ interface Props {
   onPickFile: () => void;
   config: StudioConfig;
   onConfigChange: (patch: Partial<StudioConfig>) => void;
+  presets: Preset[];
+  onApplyStyle: (style: Partial<StudioConfig>, name: string) => void;
   project: Project | null;
   clips: Clip[];
   logs: string[];
@@ -143,6 +146,8 @@ export const ClipsGrid: React.FC<Props> = ({
   onPickFile,
   config,
   onConfigChange,
+  presets,
+  onApplyStyle,
   project,
   clips,
   logs,
@@ -500,6 +505,30 @@ export const ClipsGrid: React.FC<Props> = ({
               <FolderUp className="w-3.5 h-3.5 text-violet-400" />
               Файл
             </button>
+
+            <select
+              aria-label="Пресет оформления"
+              className="pill-select"
+              value=""
+              onChange={(e) => {
+                const opt = allPresetOptions(presets).find((o) => o.id === e.target.value);
+                if (opt) onApplyStyle(pickStyle(opt.config), opt.name);
+              }}
+            >
+              <option value="">Пресет…</option>
+              <optgroup label="Готовые">
+                {allPresetOptions(presets).filter((o) => o.builtin).map((o) => (
+                  <option key={o.id} value={o.id}>{o.name}</option>
+                ))}
+              </optgroup>
+              {presets.length > 0 && (
+                <optgroup label="Мои">
+                  {allPresetOptions(presets).filter((o) => !o.builtin).map((o) => (
+                    <option key={o.id} value={o.id}>{o.name}</option>
+                  ))}
+                </optgroup>
+              )}
+            </select>
 
             {isActive && source.trim() && project && source.trim() !== project.source_url_or_path && (
               <button

@@ -617,7 +617,7 @@ export default function App() {
   };
 
   if (welcomeVisible) {
-    return <WelcomeScreen version={health?.app_version || "3.0.0"} ready={sessionReady} onStart={() => setWelcomeVisible(false)} />;
+    return <WelcomeScreen version={health?.app_version || "3.1.0"} ready={sessionReady} onStart={() => setWelcomeVisible(false)} />;
   }
 
   return (
@@ -646,7 +646,16 @@ export default function App() {
           const res = await api.savePreset(name, config);
           setPresets(res.presets);
         }}
-        onApplyPreset={(p) => setConfig({ ...FALLBACK_CONFIG, ...p.config })}
+        onApplyStyle={(style) => setConfig((c) => ({ ...c, ...style }))}
+        onImportPresets={async (items) => {
+          let n = 0;
+          for (const it of items) {
+            const res = await api.savePreset(it.name, { ...FALLBACK_CONFIG, ...it.config } as StudioConfig);
+            setPresets(res.presets);
+            n += 1;
+          }
+          return n;
+        }}
         onDeletePreset={async (id) => {
           await api.deletePreset(id);
           setPresets((prev) => prev.filter((p) => p.id !== id));
@@ -667,6 +676,8 @@ export default function App() {
             onPickFile={handlePickFile}
             config={config}
             onConfigChange={patchConfig}
+            presets={presets}
+            onApplyStyle={(style) => setConfig((c) => ({ ...c, ...style }))}
             project={activeProject}
             clips={clips}
             logs={projectLogs}

@@ -16,7 +16,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-APP_VERSION = "3.0.0"
+APP_VERSION = "3.1.0"
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 

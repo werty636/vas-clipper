@@ -371,7 +371,7 @@ $marker = @{
     data_dir    = $DataDir
     branch      = $Branch
     repo        = ($Repo -replace "^https?://github.com/", "").Trim("/")
-    version     = "3.0.0"
+    version     = "3.1.0"
 } | ConvertTo-Json
 [System.IO.File]::WriteAllText((Join-Path $InstallDir ".bocut_install.json"), $marker, (New-Object System.Text.UTF8Encoding $false))
 
