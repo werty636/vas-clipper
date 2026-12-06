@@ -63,7 +63,7 @@ def check_update(force: bool = False, timeout: float = 8.0) -> dict:
         reason = network.host_unreachable_reason(url, timeout=4.0)
         if reason:
             raise RuntimeError(reason)
-        req = urllib.request.Request(url, headers={"User-Agent": "boCut-updater"})
+        req = urllib.request.Request(url, headers={"User-Agent": "VasClipper-updater"})
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             text = resp.read(200_000).decode("utf-8", "replace")
         m = re.search(r'^APP_VERSION\s*=\s*"([\d.]+)"', text, re.M)

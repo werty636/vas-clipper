@@ -161,7 +161,7 @@ export const OnboardingModal: React.FC<Props> = ({ open, health, onCompleted }) 
                 type="text"
                 value={storageRoot}
                 onChange={(e) => setStorageRoot(e.target.value)}
-                placeholder="Например, D:\boCut_data"
+                placeholder="Например, D:\VasClipper_data"
                 className="flex-1 px-3 py-2 rounded-xl bg-[#0c0c0e] border border-[#27282c] focus:border-violet-500 text-xs text-slate-100 outline-none font-mono"
               />
               <button

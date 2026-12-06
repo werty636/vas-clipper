@@ -249,7 +249,7 @@ def build_installer(build_root: Path) -> Path:
     if proc.returncode != 0:
         raise RuntimeError(f"ISCC.exe завершился с кодом {proc.returncode}")
 
-    installer_exe = build_root / "installer" / f"boCut_Setup_v{APP_VERSION}.exe"
+    installer_exe = build_root / "installer" / f"Vas_Clipper_Setup_v{APP_VERSION}.exe"
     if not installer_exe.is_file():
         raise RuntimeError(f"Установщик не создан: {installer_exe}")
 
@@ -478,7 +478,7 @@ def main() -> None:
     installer = build_installer(build_root)
     timings["installer"] = time.monotonic() - t0
 
-    print("\n=== Отчёт о сборке boCut v" + runtime.APP_VERSION + " ===")
+    print("\n=== Отчёт о сборке Vas Clipper v" + runtime.APP_VERSION + " ===")
     for stage, secs in timings.items():
         print(f"  {stage:16s}: {secs:7.1f} с")
     print(f"  {'ИТОГО':16s}: {time.monotonic() - t_total:7.1f} с")

@@ -224,7 +224,7 @@ def run_youtube_login_window() -> dict:
         return has_auth
 
     win = webview.create_window(
-        "Вход в YouTube — boCut",
+        "Вход в YouTube — Vas Clipper",
         url=youtube_auth.YOUTUBE_LOGIN_URL,
         width=960,
         height=720,

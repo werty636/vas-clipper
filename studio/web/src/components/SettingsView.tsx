@@ -713,7 +713,7 @@ export const SettingsView: React.FC<Props> = ({ health, onHealthRefresh }) => {
               disabled={ytLoading || ytAuthBusy}
               onClick={handleUpdateYtdlp}
               className="px-3 py-2 rounded-xl bg-[#0c0c0e] hover:bg-violet-600/20 border border-[#27282c] text-xs text-slate-200 flex items-center gap-1.5 transition disabled:opacity-50"
-              title="Скачать свежую версию yt-dlp.exe без переустановки boCut"
+              title="Скачать свежую версию yt-dlp.exe без переустановки Vas Clipper"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${ytLoading ? "animate-spin" : ""}`} />
               {ytLoading ? "Обновление yt-dlp…" : "🔄 Обновить загрузчик (yt-dlp)"}

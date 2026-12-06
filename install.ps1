@@ -173,7 +173,7 @@ if (-not $uvCmd) {
 Write-Ok ("uv: " + (& uv --version))
 
 # ---------------------------------------------------------------- Этап 2: исходники
-Write-Step "Этап 2/5: исходники boCut"
+Write-Step "Этап 2/5: исходники Vas Clipper"
 $localSource = $null
 if (-not $Update -and $PSScriptRoot -and (Test-Path (Join-Path $PSScriptRoot "pyproject.toml")) -and (Test-Path (Join-Path $PSScriptRoot "studio\desktop.py"))) {
     $localSource = $PSScriptRoot
@@ -336,7 +336,7 @@ if (Test-PythonExecutable $venvPy) {
         Write-Host "  1. Установите официальный Python 3.12 (Windows installer 64-bit) с https://www.python.org/downloads/" -ForegroundColor Yellow
         Write-Host "     обязательно с галочкой 'Add python.exe to PATH'." -ForegroundColor Yellow
         Write-Host "  2. Закройте PowerShell, откройте обычный PowerShell (без прав администратора)" -ForegroundColor Yellow
-        Write-Host "     и снова запустите команду установки boCut." -ForegroundColor Yellow
+        Write-Host "     и снова запустите команду установки Vas Clipper." -ForegroundColor Yellow
         Write-Host ""
         Fail "Установка прервана: нет рабочего Python 3.12"
     }

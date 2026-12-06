@@ -581,7 +581,7 @@ def _download_ytdlp_exe_to_user_bin() -> str:
         client_kw["proxy"] = proxy
     try:
         with httpx.Client(**client_kw) as client:
-            with client.stream("GET", YTDLP_EXE_RELEASE_URL, headers={"User-Agent": "boCut-Studio"}) as resp:
+            with client.stream("GET", YTDLP_EXE_RELEASE_URL, headers={"User-Agent": "VasClipper"}) as resp:
                 resp.raise_for_status()
                 with tmp.open("wb") as fh:
                     for chunk in resp.iter_bytes(chunk_size=1024 * 256):

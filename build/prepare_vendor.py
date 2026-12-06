@@ -46,7 +46,7 @@ def _download_file(url: str, dest: Path, label: str) -> None:
     if proxy:
         client_kwargs["proxy"] = proxy
     with httpx.Client(**client_kwargs) as client:
-        with client.stream("GET", url, headers={"User-Agent": "boCut-Installer/1.0"}) as resp:
+        with client.stream("GET", url, headers={"User-Agent": "VasClipper-Installer/1.0"}) as resp:
             resp.raise_for_status()
             with tmp.open("wb") as fh:
                 for chunk in resp.iter_bytes(chunk_size=1024 * 256):
@@ -155,7 +155,7 @@ def prepare_vendor(build_root: Path | None = None) -> Path:
 if __name__ == "__main__":
     import argparse
 
-    parser = argparse.ArgumentParser(description="Подготовка бинарников boCut")
+    parser = argparse.ArgumentParser(description="Подготовка бинарников Vas Clipper")
     parser.add_argument("--bin-dir", help="Целевая папка bin (терминальная установка)")
     parser.add_argument("--models-dir", help="Папка models для yunet.onnx")
     args = parser.parse_args()

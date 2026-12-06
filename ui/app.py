@@ -39,8 +39,8 @@ ctk.set_appearance_mode("dark")
 ctk.set_default_color_theme("blue")
 
 APP_NAME = "Vas Clipper"
-TG_URL = "https://t.me/studio_bo"
-GITHUB_URL = "https://github.com/JAGUARWR/boCut_"
+TG_URL = ""
+GITHUB_URL = "https://github.com/werty636/vas-clipper"
 ICON_PATH = PROJECT_ROOT / "assets" / "icon.ico"
 DEMO_BANNER_PATH = PROJECT_ROOT / "assets" / "banners" / "demo_banner.png"
 PRESETS_PATH = PROJECT_ROOT / "presets_webcams.json"
@@ -518,7 +518,7 @@ class App(ctk.CTk):
 
         links = ctk.CTkFrame(foot, fg_color="transparent")
         links.grid(row=0, column=2, padx=14, pady=4, sticky="e")
-        for idx, (label, url) in enumerate((("Telegram", TG_URL), ("GitHub", GITHUB_URL))):
+        for idx, (label, url) in enumerate((("GitHub", GITHUB_URL),)):
             btn = ctk.CTkButton(
                 links,
                 text=label,
